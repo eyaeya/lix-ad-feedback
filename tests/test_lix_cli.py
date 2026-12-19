@@ -1,0 +1,567 @@
+"""命令行：每条命令的输出与退出码，以及从命令到接口的整条链路。全部走假传输。"""
+
+import io
+import json
+import pathlib
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from datetime import datetime, timedelta
+from types import SimpleNamespace
+from urllib.parse import urlsplit
+
+import lix_test_support as support
+from lix_test_support import FAKE_CODE, FAKE_PHONE, FAKE_VIN, FAKE_VIN_2, reply
+from lix import cli, config
+from lix.session import IDENTITY_FILE, PENDING_FILE, SESSION_FILE, Home
+from test_lix_account import MAIN_TOKEN, NOW, make_identity, saved
+from test_lix_api import CHARGE_TOKEN, FAKE_VIN_3, LIST_TOKEN, PLATE_PAGE, messages
+from test_lix_feedback import notice
+from lix import transfer
+from test_lix_login import oauth_callback, setup_replies, token_reply
+from test_lix_login_page import SMS_SENT, Browser, login_replies
+from test_lix_login_text import CAPTCHA, SSO
+
+TZ = config.TZ
+MESSAGE_TOKEN = reply({"access_token": "fake-message-token"})
+CAR_1 = {"vin": FAKE_VIN, "plate": "假A00000", "nickname": "假车一"}
+CAR_2 = {"vin": FAKE_VIN_2, "plate": "", "nickname": "假车二"}
+CAR_3 = {"vin": FAKE_VIN_3, "plate": "假B11111", "nickname": "假车三"}
+THREE_CARS = [CAR_1, CAR_2, CAR_3]
+
+
+def at(day, clock):
+    """2027 年 1 月某天的北京时间。NOW 对应 2027-01-15 16:00。"""
+    return datetime.strptime("2027-01-%02d %s" % (day, clock), "%Y-%m-%d %H:%M").replace(tzinfo=TZ)
+
+
+def page(elements, total_pages=1):
+    return reply(messages(elements, total_pages))
+
+
+def path_of(call):
+    return urlsplit(call[1]).path
+
+
+class CliCase(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.home = Home(temporary.name)
+        self.home.save_json(IDENTITY_FILE, make_identity().to_json())
+
+    def sign_in(self, **changes):
+        self.home.save_json(SESSION_FILE, saved(**changes))
+
+    def cached(self, items):
+        return {"items": items, "updated_at": NOW}
+
+    def run_cli(self, argv, replies=(), transport=None, open_browser=None, home=None, stdin=None):
+        transport = transport or support.Replies(list(replies))
+        out, err, stdin = io.StringIO(), io.StringIO(), stdin if stdin is not None else io.StringIO()
+        code = cli.main(argv, stdin=stdin, stdout=out, stderr=err, home=(home or self.home).path, transport=transport,
+                        clock=lambda: NOW, open_browser=open_browser)
+        return out.getvalue(), err.getvalue(), code, transport
+
+    def run_json(self, argv, replies=(), **options):
+        text, err, code, transport = self.run_cli(argv, replies, **options)
+        return json.loads(text), code, transport
+
+    def other_machine(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        return Home(temporary.name)
+
+
+class StatusTest(CliCase):
+    def test_without_login_reports_it_and_touches_nothing(self):
+        data, code, transport = self.run_json(["status"])
+        self.assertEqual((data, code, transport.calls), ({"ok": True, "logged_in": False}, 0, []))
+
+    def test_unusable_or_revoked_session_counts_as_not_logged_in_and_says_why(self):
+        for changes in ({"revoked": True}, {"main": {"access_token": "", "refresh_token": "x"}}, {"cookies": "broken"}):
+            with self.subTest(changes=changes):
+                self.sign_in(**changes)
+                data, code, transport = self.run_json(["status"])
+                self.assertEqual((data["ok"], data["logged_in"], code, transport.calls), (True, False, 0, []))
+                self.assertTrue(data["reason"])
+
+    def test_saved_login_is_summarised_without_touching_the_network(self):
+        self.sign_in(vehicles=self.cached([CAR_1]))
+        data, code, transport = self.run_json(["status"])
+        self.assertEqual((data, code, transport.calls), ({
+            "ok": True, "logged_in": True, "expires_at": "2027-01-16 16:00", "days_left": 1,
+            "identity_valid_to": "2027-05-15 16:00", "vehicles": 1}, 0, []))
+
+    def test_login_of_unknown_length_has_no_expiry_and_no_day_count(self):
+        self.sign_in(main={"access_token": "fake-main-token", "refresh_token": "x", "expires_at": None})
+        data, code, _ = self.run_json(["status"])
+        self.assertEqual((data["logged_in"], data["expires_at"], data["days_left"], code), (True, None, None, 0))
+
+    def test_login_whose_signing_identity_is_gone_says_why(self):
+        self.sign_in()
+        self.home.delete(IDENTITY_FILE)
+        data, code, transport = self.run_json(["status"])
+        self.assertEqual((data["logged_in"], code, transport.calls), (False, 0, []))
+        self.assertIn("重新登录", data["reason"])
+
+    def test_check_makes_exactly_one_request_when_the_login_still_works(self):
+        self.sign_in()
+        data, code, transport = self.run_json(["status", "--check"], [MESSAGE_TOKEN])
+        self.assertEqual((data["ok"], data["logged_in"], data["checked"], code), (True, True, True, 0))
+        self.assertEqual([path_of(call) for call in transport.calls], ["/api/auth"])
+
+    def test_check_reports_when_the_login_is_no_longer_accepted(self):
+        for outcome, status, expected in ((reply({"error": "invalid_grant"}), "login_required", 3), (reply(status=500), "upstream", 6)):
+            with self.subTest(status=status):
+                self.sign_in()
+                data, code, transport = self.run_json(["status", "--check"], [outcome])
+                self.assertEqual((data["ok"], data["status"], code), (False, status, expected))
+                if status == "login_required":
+                    self.assertEqual(data["next"], "lix login")
+                self.assertEqual(len(transport.calls), 1)
+
+    def test_check_without_a_login_asks_for_one(self):
+        data, code, transport = self.run_json(["status", "--check"])
+        self.assertEqual((data["status"], code, data["next"], transport.calls), ("login_required", 3, "lix login", []))
+
+
+class VehiclesTest(CliCase):
+    def test_vehicles_lists_plate_nickname_and_vin(self):
+        self.sign_in()
+        data, code, transport = self.run_json(["vehicles"], [CHARGE_TOKEN, reply(PLATE_PAGE)])
+        self.assertEqual((data, code), ({"ok": True, "count": 3, "vehicles": [
+            {"index": 1, "plate": "假A00000", "nickname": "假车一", "vin": FAKE_VIN},
+            {"index": 2, "plate": "未登记", "nickname": "", "vin": FAKE_VIN_2},
+            {"index": 3, "plate": "假B11111", "nickname": "假车二", "vin": FAKE_VIN_3}]}, 0))
+        self.assertEqual(self.home.load_json(SESSION_FILE)["vehicles"]["items"][0], CAR_1)
+
+    def test_vehicles_uses_the_cache_unless_asked_to_refresh(self):
+        self.sign_in(vehicles=self.cached([CAR_1]))
+        data, code, transport = self.run_json(["vehicles"])
+        self.assertEqual((data["count"], transport.calls), (1, []))
+        data, code, transport = self.run_json(["vehicles", "--refresh"], [CHARGE_TOKEN, reply({"data": {"vehicleControlCarList": []}})])
+        self.assertEqual((data["count"], len(transport.calls)), (0, 2))
+
+    def test_vehicles_needs_a_login(self):
+        data, code, transport = self.run_json(["vehicles"])
+        self.assertEqual((data["status"], code, data["next"], transport.calls), ("login_required", 3, "lix login", []))
+
+
+class FeedbackTest(CliCase):
+    def test_default_query_returns_today_with_the_cross_midnight_trip_for_one_car(self):
+        self.sign_in(vehicles=self.cached([CAR_1]))
+        trip = [notice(at(15, "08:30"), "早高峰的假反馈"), notice(at(15, "00:12"), "刚过午夜"), notice(at(14, "23:40"), "午夜前的假反馈")]
+        data, code, transport = self.run_json(["feedback"], [MESSAGE_TOKEN, page(trip)])
+        self.assertEqual(code, 0)
+        self.assertEqual(data, {
+            "ok": True, "generated_at": "2027-01-15 16:00", "timezone": "Asia/Shanghai",
+            "range": {"from": "2027-01-15 00:00", "to": "2027-01-15 16:00", "kind": "today", "merged": True},
+            "complete": True, "count": 3, "vehicle": CAR_1,
+            "records": [{"vin": FAKE_VIN, "time": "2027-01-15 08:30", "content": "早高峰的假反馈"},
+                        {"vin": FAKE_VIN, "time": "2027-01-15 00:12", "content": "刚过午夜"},
+                        {"vin": FAKE_VIN, "time": "2027-01-14 23:40", "content": "午夜前的假反馈"}]})
+        # 一辆车的账号不用查车辆列表：只换一次票、取一页通知。
+        self.assertEqual([(call[0], path_of(call)) for call in transport.calls], [("POST", "/api/auth"), ("GET", "/mms-api/v1-0/message")])
+
+    def test_several_cars_with_records_asks_which_one_and_says_how_to_continue(self):
+        self.sign_in(vehicles=self.cached(THREE_CARS))
+        data, code, transport = self.run_json(["feedback", "--date", "2027-01-14"], [MESSAGE_TOKEN, page([notice(at(14, "10:00"))])])
+        self.assertEqual((data["ok"], data["status"], code, data["count"]), (False, "vehicle_required", 4, 1))
+        self.assertEqual(data["vehicles"], [
+            {"index": 1, "plate": "假A00000", "nickname": "假车一", "vin": FAKE_VIN},
+            {"index": 2, "plate": "未登记", "nickname": "假车二", "vin": FAKE_VIN_2},
+            {"index": 3, "plate": "假B11111", "nickname": "假车三", "vin": FAKE_VIN_3}])
+        self.assertEqual(data["next"], "lix feedback --date 2027-01-14 --plate <车牌>")
+        # 问用户之前不去查车辆列表。
+        self.assertEqual([path_of(call) for call in transport.calls], ["/api/auth", "/mms-api/v1-0/message"])
+
+    def test_continue_command_keeps_the_time_range_and_options_the_user_asked_for(self):
+        self.sign_in(vehicles=self.cached(THREE_CARS))
+        argv = ["feedback", "--from", "2027-01-15 06:30", "--to", "2027-01-15 08:30", "--oldest-first", "--format", "markdown"]
+        data, code, _ = self.run_json(argv, [MESSAGE_TOKEN, page([notice(at(15, "08:00"))])])
+        self.assertEqual(code, 4)
+        self.assertEqual(data["next"], 'lix feedback --from "2027-01-15 06:30" --to "2027-01-15 08:30" --oldest-first --format markdown --plate <车牌>')
+
+    def test_several_cars_with_no_records_does_not_ask(self):
+        self.sign_in(vehicles=self.cached(THREE_CARS))
+        data, code, transport = self.run_json(["feedback"], [MESSAGE_TOKEN, page([notice(at(13, "10:00"))])])
+        self.assertEqual((code, data["count"], data["vehicle"], data["records"]), (0, 0, None, []))
+        self.assertEqual([path_of(call) for call in transport.calls], ["/api/auth", "/mms-api/v1-0/message"])
+
+    def test_naming_the_plate_answers_in_one_go(self):
+        self.sign_in()
+        trip = [notice(at(15, "08:30"), "第三辆车的假反馈")]
+        data, code, transport = self.run_json(["feedback", "--plate", "假b·11111"], [MESSAGE_TOKEN, page(trip), CHARGE_TOKEN, reply(PLATE_PAGE)])
+        self.assertEqual((code, data["vehicle"], data["records"]), (0, {"vin": FAKE_VIN_3, "plate": "假B11111", "nickname": "假车二"},
+                                                                   [{"vin": FAKE_VIN_3, "time": "2027-01-15 08:30", "content": "第三辆车的假反馈"}]))
+        self.assertEqual([path_of(call) for call in transport.calls],
+                         ["/api/auth", "/mms-api/v1-0/message", "/api/auth", "/lcp-bff-app-api/plate-number/v1/list"])
+
+    def test_naming_the_vin_skips_the_vehicle_list(self):
+        self.sign_in()
+        data, code, transport = self.run_json(["feedback", "--vin", FAKE_VIN_2.lower()], [MESSAGE_TOKEN, page([notice(at(15, "08:30"))])])
+        self.assertEqual((code, data["vehicle"], data["records"][0]["vin"]), (0, {"vin": FAKE_VIN_2, "plate": "", "nickname": ""}, FAKE_VIN_2))
+        self.assertEqual(len(transport.calls), 2)
+
+    def test_malformed_vin_is_a_usage_error(self):
+        self.sign_in(vehicles=self.cached([CAR_1]))
+        for vin in ("SHORT", FAKE_VIN[:-1] + "I", FAKE_VIN + "0"):
+            with self.subTest(vin=vin):
+                data, code, transport = self.run_json(["feedback", "--vin", vin], [MESSAGE_TOKEN, page([notice(at(15, "08:30"))])])
+                self.assertEqual((data["status"], code, len(transport.calls)), ("usage", 2, 2))
+                self.assertIn("车架号", data["message"])
+
+    def test_unknown_plate_is_reported_with_the_list(self):
+        self.sign_in(vehicles=self.cached(THREE_CARS))
+        data, code, transport = self.run_json(["feedback", "--plate", "假Z99999"], [MESSAGE_TOKEN, page([notice(at(15, "08:30"))])])
+        self.assertEqual((data["status"], code, len(data["vehicles"])), ("vehicle_required", 4, 3))
+
+    def test_range_and_order_options_are_passed_through(self):
+        self.sign_in(vehicles=self.cached([CAR_1]))
+        items = [notice(at(15, "08:00"), "新的"), notice(at(15, "07:00"), "旧的"), notice(at(14, "20:00"), "更早的")]
+        data, code, _ = self.run_json(["feedback", "--from", "2027-01-15 06:30", "--to", "2027-01-15 08:30", "--oldest-first"], [MESSAGE_TOKEN, page(items)])
+        self.assertEqual((data["range"], [record["content"] for record in data["records"]]),
+                         ({"from": "2027-01-15 06:30", "to": "2027-01-15 08:30", "kind": "range", "merged": False}, ["旧的", "新的"]))
+        data, code, _ = self.run_json(["feedback", "--no-merge"], [MESSAGE_TOKEN, page(items)])
+        self.assertEqual((data["range"]["merged"], [record["content"] for record in data["records"]]), (False, ["新的", "旧的"]))
+
+    def test_markdown_output_is_ready_to_show(self):
+        self.sign_in(vehicles=self.cached([CAR_1]))
+        items = [notice(at(15, "08:30"), "带竖线|和\n换行的假反馈"), notice(at(15, "07:00"), "第二条"),
+                 notice(at(15, "06:00"), "本来就写着\\|的假反馈")]
+        text, err, code, _ = self.run_cli(["feedback", "--format", "markdown"], [MESSAGE_TOKEN, page(items)])
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("# 理想 AD 反馈记录", text)
+        self.assertEqual(text.splitlines()[2], "车辆：假A00000（假车一）· VIN " + FAKE_VIN)
+        self.assertIn("2027-01-15 00:00 至 2027-01-15 16:00", text)
+        self.assertIn("| 2027-01-15 08:30 | 带竖线\\|和<br>换行的假反馈 |", text)
+        self.assertIn("| 2027-01-15 07:00 | 第二条 |", text)
+        self.assertIn("| 2027-01-15 06:00 | 本来就写着\\\\\\|的假反馈 |", text)
+        self.assertIn("共 3 条，最新在前。", text)
+        self.assertNotIn("注：", text)
+        with self.assertRaises(ValueError):
+            json.loads(text)
+
+    def test_markdown_without_a_nickname_or_with_the_oldest_first_option(self):
+        self.sign_in(vehicles=self.cached([{"vin": FAKE_VIN, "plate": "假A00000", "nickname": ""}]))
+        items = [notice(at(15, "08:30"), "新的"), notice(at(15, "07:00"), "旧的")]
+        text, _, code, _ = self.run_cli(["feedback", "--format", "markdown", "--oldest-first"], [MESSAGE_TOKEN, page(items)])
+        self.assertEqual(code, 0)
+        self.assertEqual(text.splitlines()[2], "车辆：假A00000 · VIN " + FAKE_VIN)
+        self.assertIn("共 2 条，最早在前。", text)
+        self.assertLess(text.index("| 2027-01-15 07:00 | 旧的 |"), text.index("| 2027-01-15 08:30 | 新的 |"))
+
+    def test_markdown_for_nothing_found_or_no_vehicle_says_so(self):
+        self.sign_in(vehicles=self.cached([CAR_1]))
+        text, _, code, _ = self.run_cli(["feedback", "--format", "markdown"], [MESSAGE_TOKEN, page([])])
+        self.assertEqual(code, 0)
+        self.assertIn("没有 AD 反馈记录", text)
+        self.sign_in()
+        text, _, code, _ = self.run_cli(["feedback", "--format", "markdown"],
+                                        [MESSAGE_TOKEN, page([notice(at(15, "08:30"))]), CHARGE_TOKEN, reply(status=500), LIST_TOKEN, reply(status=500)])
+        self.assertEqual(code, 0)
+        self.assertIn("车辆：未能确定", text)
+        self.assertIn("| 2027-01-15 08:30 | 假反馈正文 |", text)
+        self.assertIn("注：" + cli.VEHICLES_NOTE, text)
+
+    def test_unavailable_vehicle_list_does_not_hide_the_records(self):
+        self.sign_in()
+        data, code, transport = self.run_json(["feedback"], [MESSAGE_TOKEN, page([notice(at(15, "08:30"))]),
+                                                             CHARGE_TOKEN, reply(status=500), LIST_TOKEN, reply(status=500)])
+        self.assertEqual(code, 0)
+        self.assertEqual((data["vehicle"], data["records"][0]["vin"], data["count"]), (None, None, 1))
+        self.assertIn("--vin", data["note"])
+
+    def test_account_without_vehicles_still_lists_the_records(self):
+        self.sign_in()
+        data, code, _ = self.run_json(["feedback"], [MESSAGE_TOKEN, page([notice(at(15, "08:30"))]), CHARGE_TOKEN, reply({"data": {}})])
+        self.assertEqual((code, data["vehicle"], data["count"]), (0, None, 1))
+        self.assertIn("没有车辆", data["note"])
+
+    def test_page_limit_is_told_to_the_caller(self):
+        self.sign_in(vehicles=self.cached([CAR_1]))
+        pages = [page([notice(at(15, "15:00") - timedelta(minutes=5 * (50 * number + row)), "连续的第 %d 条" % row) for row in range(50)], 99)
+                 for number in range(config.MAX_PAGES)]
+        data, code, transport = self.run_json(["feedback"], [MESSAGE_TOKEN] + pages)
+        self.assertEqual((code, data["complete"], data["count"], len(transport.calls)), (0, False, config.MAX_PAGES * 50, config.MAX_PAGES + 1))
+        self.assertIn("可能不全", data["note"])
+
+    def test_rate_limit_stops_with_the_wait_time(self):
+        self.sign_in(vehicles=self.cached([CAR_1]))
+        data, code, transport = self.run_json(["feedback"], [MESSAGE_TOKEN, reply(status=429, headers={"Retry-After": "45"})])
+        self.assertEqual((data["status"], code, data["retry_after"], len(transport.calls)), ("rate_limited", 5, 45, 2))
+
+    def test_feedback_needs_a_login(self):
+        data, code, transport = self.run_json(["feedback"])
+        self.assertEqual((data["status"], code, transport.calls), ("login_required", 3, []))
+
+    def test_feedback_only_ever_reads(self):
+        self.sign_in()
+        _, _, _, transport = self.run_cli(["feedback", "--plate", "假A00000"], [MESSAGE_TOKEN, page([notice(at(15, "08:30"))]), CHARGE_TOKEN, reply(PLATE_PAGE)])
+        business = [call for call in transport.calls if "api-app.lixiang.com" in call[1]]
+        self.assertEqual([call[0] for call in business], ["GET", "GET"])
+
+    def test_bad_arguments_are_usage_errors(self):
+        self.sign_in(vehicles=self.cached([CAR_1]))
+        for argv in (["feedback", "--date", "2027-01-14", "--from", "2027-01-15"], ["feedback", "--to", "2027-01-15 08:00"],
+                     ["feedback", "--from", "昨天"], ["feedback", "--date", "2027-01-14 10:00"], ["feedback", "--to", "2027-01-14"],
+                     ["feedback", "--plate", "假A00000", "--vin", FAKE_VIN], ["feedback", "--format", "csv"],
+                     ["no-such-command"], []):
+            with self.subTest(argv=argv):
+                data, code, transport = self.run_json(argv, [MESSAGE_TOKEN, page([])])
+                self.assertEqual((data["ok"], data["status"], code, transport.calls), (False, "usage", 2, []))
+
+
+class LoginTest(CliCase):
+    def login_command(self, replies=(), argv=("login", "--port", "0")):
+        """在后台线程里运行 lix login，等它“打开浏览器”。页面地址和后台结果都记在返回的对象上。"""
+        transport = support.Replies(list(replies))
+        launch = SimpleNamespace(transport=transport, url=None, result=None, error=None)
+        opened = threading.Event()
+
+        def run():
+            out = io.StringIO()
+            try:
+                code = cli.main(list(argv), stdout=out, stderr=io.StringIO(), home=self.home.path, transport=transport,
+                                clock=lambda: NOW, open_browser=lambda url: setattr(launch, "url", url) or opened.set() or True)
+                launch.result = (json.loads(out.getvalue()), code)
+            except BaseException as error:
+                launch.error = error
+        launch.thread = threading.Thread(target=run, daemon=True)
+        launch.thread.start()
+        self.assertTrue(opened.wait(5), "lix login 没有打开浏览器" + ("" if launch.error is None else "：" + repr(launch.error)))
+        return launch
+
+    def test_login_without_a_browser_says_so_without_waiting(self):
+        data, code, transport = self.run_json(["login"], open_browser=lambda url: False)
+        self.assertEqual((data["status"], code, transport.calls), ("browser_unavailable", 6, []))
+        # 指的是“本机登录、页面上复制、这里导入”这条路。对话式登录只是备选，不出现在 next 里：
+        # 没有浏览器的新环境里它多半一上来就要求人机验证。
+        self.assertEqual(data["next"], "lix import")
+        self.assertIn("复制", data["message"])
+        self.assertIn("lix import", data["message"])
+        self.assertIsNone(self.home.load_json(SESSION_FILE))
+
+    def test_login_when_already_logged_in_does_not_start_a_second_one(self):
+        self.sign_in()
+        opened = []
+        data, code, transport = self.run_json(["login"], open_browser=lambda url: opened.append(url) or True)
+        self.assertEqual((data, code, opened, transport.calls), (
+            {"ok": True, "logged_in": True, "already_logged_in": True, "expires_at": "2027-01-16 16:00", "days_left": 1,
+             "note": "这台机器上已经保存着登录，所以没有重新登录。要换账号，请先运行 lix logout。"}, 0, [], []))
+
+    def test_login_through_the_command_line_saves_the_session(self):
+        launch = self.login_command()
+        launch.transport.items.extend(login_replies(launch.transport))
+        browser = Browser()
+        browser.call(launch.url)
+        self.assertEqual(browser.json(launch.url + "/start", {"phone": FAKE_PHONE}), (200, SMS_SENT))
+        # 页面拿到的结果是登录完成，命令行的输出里不带那段可以复制的登录文本（它只出现在页面上，或 lix export 的输出里）。
+        self.assertEqual(browser.json(launch.url + "/code", {"code": FAKE_CODE})[1]["status"], "complete")
+        launch.thread.join(5)
+        if launch.error is not None:
+            raise launch.error
+        self.assertEqual(launch.result, ({"ok": True, "logged_in": True, "expires_at": "2027-04-15 16:00", "days_left": 90,
+                                          "next": "lix feedback"}, 0))
+        self.assertEqual(self.home.load_json(SESSION_FILE)["main"]["access_token"], MAIN_TOKEN)
+        # 登录之后，status 不联网就能读出这份登录。
+        data, code, transport = self.run_json(["status"])
+        self.assertEqual((data["logged_in"], data["expires_at"], transport.calls), (True, "2027-04-15 16:00", []))
+
+    def test_login_refuses_a_port_that_cannot_be_used(self):
+        for port in ("70000", "abc", "-1"):
+            with self.subTest(port=port):
+                data, code, transport = self.run_json(["login", "--port", port], open_browser=lambda url: False)
+                self.assertEqual((data["status"], code, transport.calls), ("usage", 2, []))
+
+
+class LoginByTextTest(CliCase):
+    def begun(self):
+        data, code, asked = self.run_json(["login", "--phone", FAKE_PHONE], transport=support.Replies(setup_replies(first=SSO)))
+        self.assertEqual((data, code), ({"ok": True, "status": "sms_sent", "retry_after": 60, "expires_in": 600,
+                                         "next": "lix login --code <六位验证码>"}, 0))
+        return asked
+
+    def test_asking_for_a_sms_and_then_giving_the_code_logs_in(self):
+        asked = self.begun()
+        later = support.Replies([reply({"challenge_token": "fake-sms-proof"}), reply(), oauth_callback(asked), token_reply()])
+        data, code, _ = self.run_json(["login", "--code", FAKE_CODE], transport=later)
+        self.assertEqual((data, code), ({"ok": True, "logged_in": True, "expires_at": "2027-04-15 16:00", "days_left": 90,
+                                         "next": "lix feedback"}, 0))
+        self.assertEqual(self.home.load_json(SESSION_FILE)["main"]["access_token"], MAIN_TOKEN)
+        self.assertIsNone(self.home.load_json(PENDING_FILE))
+
+    def test_wrong_code_is_asked_again_and_a_captcha_stops_with_the_other_way(self):
+        asked = self.begun()
+        data, code, _ = self.run_json(["login", "--code", "111111"], transport=support.Replies([reply(status=400)]))
+        self.assertEqual((data["status"], code, data["next"]), ("code_rejected", 2, "lix login --code <六位验证码>"))
+        self.assertNotIn("111111", json.dumps(data))
+        data, code, _ = self.run_json(["login", "--code", FAKE_CODE], transport=support.Replies([reply(CAPTCHA)]))
+        self.assertEqual((data["status"], code, data["next"]), ("captcha_required", 7, "lix import"))
+        self.assertIn("复制", data["message"])
+        self.assertEqual((self.home.load_json(PENDING_FILE), self.home.load_json(SESSION_FILE)), (None, None))
+
+    def test_code_without_an_ongoing_login_or_a_bad_phone_is_a_usage_error(self):
+        for argv in (["login", "--code", FAKE_CODE], ["login", "--phone", "not-a-phone"], ["login", "--phone", FAKE_PHONE, "--code", FAKE_CODE],
+                     ["login", "--phone", FAKE_PHONE, "--port", "9000"], ["login", "--code", "12ab56"]):
+            with self.subTest(argv=argv):
+                data, code, transport = self.run_json(argv)
+                self.assertEqual((data["status"], code, transport.calls), ("usage", 2, []))
+
+    def test_status_shows_an_ongoing_login(self):
+        self.begun()
+        data, code, _ = self.run_json(["status"])
+        self.assertEqual((data["logged_in"], data["pending_login"], code), (False, {"status": "sms_sent", "expires_in": 600}, 0))
+
+
+class ExportImportTest(CliCase):
+    def export(self):
+        self.sign_in()
+        text, err, code, transport = self.run_cli(["export"])
+        self.assertEqual((code, transport.calls), (0, []))
+        self.assertIn("凭据", err)
+        return text
+
+    def test_export_prints_the_text_itself_so_it_can_be_copied(self):
+        text = self.export()
+        self.assertTrue(text.startswith("LIX1."))
+        self.assertTrue(text.endswith("\n"))
+        self.assertNotIn('"ok"', text)                        # 不是 JSON，整段就是要复制的内容
+        session_data, identity = transfer.decode(text)
+        self.assertEqual((session_data["main"]["access_token"], identity["device_id"]), (MAIN_TOKEN, "0" * 32))
+        # 文本里是压缩编码之后的内容，令牌、Cookie 和手机号都不以原样出现。
+        for secret in (MAIN_TOKEN, "fake-refresh-token", "fake-sso", FAKE_PHONE):
+            self.assertNotIn(secret, text)
+
+    def test_export_needs_a_login(self):
+        data, code, transport = self.run_json(["export"])
+        self.assertEqual((data["status"], code, transport.calls), ("login_required", 3, []))
+
+    def test_import_takes_pasted_text_or_stdin_and_never_touches_the_network(self):
+        text = self.export()
+        target = self.other_machine()
+        data, code, transport = self.run_json(["import", "--text", text], home=target)
+        self.assertEqual((data, code, transport.calls), ({"ok": True, "logged_in": True, "imported": True, "expires_at": "2027-01-16 16:00",
+                                                          "days_left": 1, "next": "lix feedback"}, 0, []))
+        self.assertEqual(target.load_json(SESSION_FILE)["main"]["access_token"], MAIN_TOKEN)
+        second = self.other_machine()
+        data, code, transport = self.run_json(["import"], home=second, stdin=io.StringIO("  " + text + "\n"))
+        self.assertEqual((data["imported"], code, transport.calls), (True, 0, []))
+
+    def test_import_refuses_to_replace_a_login_unless_told_to(self):
+        text = self.export()
+        data, code, _ = self.run_json(["import", "--text", text])
+        self.assertEqual((data["status"], code, data["next"]), ("usage", 2, "lix import --replace"))
+        self.assertEqual(self.home.load_json(SESSION_FILE)["main"]["access_token"], MAIN_TOKEN)
+        self.sign_in(main={"access_token": "fake-older", "refresh_token": "x", "expires_at": None})
+        data, code, _ = self.run_json(["import", "--text", text, "--replace"])
+        self.assertEqual((data["imported"], code), (True, 0))
+        self.assertEqual(self.home.load_json(SESSION_FILE)["main"]["access_token"], MAIN_TOKEN)
+
+    def test_import_of_damaged_or_foreign_text_explains_and_writes_nothing(self):
+        text = self.export()
+        target = self.other_machine()
+        head = text[:-20].rstrip()
+        changed = head[:-1] + ("B" if head[-1] != "B" else "C") + text[-20:]
+        for damaged, word in ((text[:-20], "不完整"), (changed, "不完整"), ("hello", "不是 lix 导出")):
+            with self.subTest(word=word, length=len(damaged)):
+                data, code, _ = self.run_json(["import", "--text", damaged], home=target)
+                self.assertEqual((data["ok"], data["status"], code), (False, "usage", 2))
+                self.assertIn(word, data["message"])
+                self.assertEqual((target.load_json(SESSION_FILE), target.load_json(IDENTITY_FILE)), (None, None))
+
+    def test_import_without_any_text_says_how_to_give_it(self):
+        data, code, _ = self.run_json(["import"])
+        self.assertEqual((data["status"], code), ("usage", 2))
+        self.assertIn("--text", data["message"])
+
+
+class PortabilityTest(CliCase):
+    def test_output_is_utf8_even_when_the_console_defaults_to_another_encoding(self):
+        # Windows 中文系统的控制台和管道默认是 GBK：反馈正文里的一个表情符号就会让输出报错。统一按 UTF-8 输出。
+        self.sign_in(vehicles=self.cached([{"vin": FAKE_VIN, "plate": "假A00000", "nickname": "假车\U0001F697"}]))
+        raw, errors = io.BytesIO(), io.BytesIO()
+        console, log = io.TextIOWrapper(raw, encoding="cp936"), io.TextIOWrapper(errors, encoding="cp936")
+        code = cli.main(["vehicles"], stdout=console, stderr=log, home=self.home.path, transport=support.Replies(), clock=lambda: NOW)
+        console.flush()
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(raw.getvalue().decode("utf-8"))["vehicles"][0]["nickname"], "假车\U0001F697")
+        log.flush()
+        self.assertEqual(errors.getvalue(), b"")
+
+    def test_old_python_gets_a_plain_message(self):
+        scripts = pathlib.Path(__file__).resolve().parents[1] / "scripts"
+        fake = ("import collections, sys; sys.version_info = collections.namedtuple('V', 'major minor micro releaselevel serial')"
+                "(3, 8, 10, 'final', 0); sys.path.insert(0, %r); import lix" % str(scripts))
+        done = subprocess.run([sys.executable, "-c", fake], capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("Python 3.9", done.stderr)
+        self.assertIn("3.8.10", done.stderr)
+
+
+class LogoutTest(CliCase):
+    def test_logout_removes_the_saved_login_and_pending_login(self):
+        self.sign_in()
+        self.home.save_json(PENDING_FILE, {"x": 1})
+        data, code, transport = self.run_json(["logout"])
+        self.assertEqual((data, code, transport.calls), ({"ok": True, "logged_out": True,
+                                                          "note": "只删除了这台机器上保存的登录，没有向官方服务器注销。"}, 0, []))
+        self.assertEqual((self.home.load_json(SESSION_FILE), self.home.load_json(PENDING_FILE)), (None, None))
+        self.assertIsNotNone(self.home.load_json(IDENTITY_FILE))
+        data, code, _ = self.run_json(["logout"])
+        self.assertEqual((data["logged_out"], code), (True, 0))
+
+
+class RobustnessTest(CliCase):
+    def test_unexpected_error_is_reported_without_its_details(self):
+        def explode(method, url, headers, body):
+            raise RuntimeError("private-upstream-detail")
+        self.sign_in(vehicles=self.cached([CAR_1]))
+        text, err, code, _ = self.run_cli(["feedback"], transport=explode)
+        data = json.loads(text)
+        self.assertEqual((data["ok"], data["status"], code), (False, "error", 6))
+        self.assertIn("RuntimeError", data["message"])
+        self.assertNotIn("private-upstream-detail", text + err)
+        text, err, code, _ = self.run_cli(["feedback", "--verbose"], transport=explode)
+        self.assertEqual(code, 6)
+        self.assertIn("private-upstream-detail", err)      # 排错时才给调用方看调用栈
+
+    def test_verbose_lists_each_request_without_its_secrets(self):
+        self.sign_in(vehicles=self.cached([CAR_1]))
+        first = reply({"access_token": "fake-message-token"}, status=300, headers={"Set-Cookie": "private-cookie-detail=1; Secure"})
+        text, err, code, transport = self.run_cli(["feedback", "--verbose"], [first, page([notice(at(15, "08:30"))])])
+        self.assertEqual(code, 0)
+        self.assertEqual(err.splitlines(), ["POST id.lixiang.com/api/auth 300", "GET api-app.lixiang.com/mms-api/v1-0/message 200"])
+        for secret in ("private-cookie-detail", "fake-main-token", "fake-sso", "fake-message-token"):
+            self.assertNotIn(secret, err)
+        text, err, code, _ = self.run_cli(["feedback"], [first, page([notice(at(15, "08:30"))])])
+        self.assertEqual((code, err), (0, ""))
+
+    def test_verbose_hides_the_login_challenge_id(self):
+        out = io.StringIO()
+        transport = cli._Logging(lambda method, url, headers, body: reply(), out)
+        transport("POST", "https://id.lixiang.com/api/challenge/li_user%3Alivis%3Amfa_verify/private-challenge-id", {}, b"a=b")
+        transport("POST", "https://id.lixiang.com/api/challenge", {}, b"a=b")
+        transport("GET", "https://id.lixiang.com/api/session", {}, b"")
+        self.assertEqual(out.getvalue().splitlines(), [
+            "POST id.lixiang.com/api/challenge/li_user%3Alivis%3Amfa_verify/… 200",
+            "POST id.lixiang.com/api/challenge 200",
+            "GET id.lixiang.com/api/session 200"])
+
+    def test_version(self):
+        data, code, _ = self.run_json(["--version"])
+        self.assertEqual((data, code), ({"ok": True, "version": cli.VERSION}, 0))
+
+    def test_ctrl_c_is_reported_as_cancelled(self):
+        def interrupt(method, url, headers, body):
+            raise KeyboardInterrupt
+        self.sign_in(vehicles=self.cached([CAR_1]))
+        text, err, code, _ = self.run_cli(["feedback"], transport=interrupt)
+        self.assertEqual((json.loads(text), code, err), ({"ok": False, "status": "cancelled", "message": "已取消。"}, 130, ""))
+
+
+if __name__ == "__main__":
+    unittest.main()
