@@ -8,7 +8,7 @@
 import hashlib
 
 _SBOX = None
-_RCON = [0x01]
+_RCON = (0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1B, 0x36)
 _SHA256_DIGEST_INFO = bytes.fromhex("3031300d060960864801650304020105000420")
 
 
@@ -53,8 +53,6 @@ def _expand(key):
     words = [list(key[4 * index:4 * index + 4]) for index in range(len(key) // 4)]
     count = len(words)
     sbox = _sbox()
-    while len(_RCON) < len(key) // 4 + 6:
-        _RCON.append(_xtime(_RCON[-1]))
     for index in range(count, 4 * (count + 7)):
         temp = list(words[index - 1])
         if index % count == 0:

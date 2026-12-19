@@ -97,9 +97,12 @@ def _role_id(value):
 
 
 def _key_role(row):
-    """按官方字段区分主钥匙与家庭/共享钥匙；认不出时标 unknown，不靠顺序或昵称猜测。"""
+    """按官方字段区分主钥匙与家庭/共享钥匙；存在无法识别的角色值时一律标 unknown，不靠顺序或昵称猜测。"""
     relationship = row.get("vehicleType")
-    role = _role_id(row.get("vehicleRoleId"))
+    raw_role = row.get("vehicleRoleId")
+    role = _role_id(raw_role)
+    if raw_role is not None and role is None:
+        return "unknown"
     if relationship == "owned" and (role is None or role in PRIMARY_ROLE_IDS):
         return "primary"
     if relationship == "authorized" and (role is None or role in SHARED_ROLE_IDS):
@@ -118,7 +121,7 @@ def _vehicle_basics(account):
             stage="vehicles.basics", subject="车辆列表")
         page = data.get("data")
         if not isinstance(page, list):
-            raise LixError("upstream", "车辆列表接口返回的结构和已知的不一样；未继续。")
+            raise LixError("upstream", "车辆列表接口返回的结构和已知的不一样；未继续。", stage="vehicles.basics")
         if not page or page == previous:
             return items
         for row in page:
@@ -147,10 +150,15 @@ def _plate_list(account):
                        stage="vehicles.plate_list", subject="车牌列表")
     body = data.get("data")
     if not isinstance(body, dict):
-        raise LixError("upstream", "车牌接口返回的结构和已知的不一样；未继续。")
+        raise LixError("upstream", "车牌接口返回的结构和已知的不一样；未继续。", stage="vehicles.plate_list")
     rows = []
     for name in ("vehicleControlCarList", "otherVehicleCarList"):
-        rows += body.get(name) or []
+        group = body.get(name)
+        if group is None:
+            continue
+        if not isinstance(group, list):
+            raise LixError("upstream", "车牌接口返回的结构和已知的不一样；未继续。", stage="vehicles.plate_list")
+        rows += group
     items, seen = [], set()
     for row in rows:
         if not isinstance(row, dict) or not isinstance(row.get("vin"), str):
@@ -172,7 +180,7 @@ def _is_vehicle(row):
     if "vehicleType" in row and row["vehicleType"] not in ("owned", "authorized"):
         return False
     info = row.get("vehicleInfo") if isinstance(row.get("vehicleInfo"), dict) else {}
-    status = info.get("vehicleStatus") if "vehicleStatus" in info else row.get("vehicleStatus")
+    status = info.get("vehicleStatus") if info.get("vehicleStatus") is not None else row.get("vehicleStatus")
     if status is not None and (type(status) is not int or status not in ACTIVE_VEHICLE_STATUSES):
         return False
     return True

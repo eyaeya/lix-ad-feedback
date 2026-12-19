@@ -58,7 +58,7 @@ class ParseTest(unittest.TestCase):
     def test_type_may_come_as_text_and_colon_may_be_full_width_or_half_width(self):
         item = notice(at("21 23:40"))
         item["action"] = json.dumps({"type": "200"})
-        item["summary"] = "处理进度: 处理中\n反馈内容：　假正文　"
+        item["summary"] = "处理进度: 已 受理\n反馈内容：　假正文　"
         self.assertEqual(feedback.parse(item).content, "假正文")
 
     def test_anything_that_is_not_an_ad_feedback_notice_is_ignored(self):

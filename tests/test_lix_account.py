@@ -175,15 +175,32 @@ class TokenExchangeTest(AccountCase):
                 self.assertEqual(len(transport.calls), 1)
                 self.assertNotIn("private", error.message + json.dumps(error.payload))
 
-    def test_token_for_another_audience_is_exchanged_separately(self):
+    def test_token_for_another_audience_or_scope_is_exchanged_separately(self):
         self.store()
         transport = Replies([reply({"access_token": fake_jwt(config.MESSAGE_AUDIENCE, NOW + 300, ["ALL"])}),
+                             reply({"access_token": fake_jwt(config.MESSAGE_AUDIENCE, NOW + 300, ["login"])}),
                              reply({"access_token": fake_jwt(config.CHARGE_AUDIENCE, NOW + 86400)})])
         account = self.load(transport)
         first = account.token(config.MESSAGE_AUDIENCE, config.MESSAGE_SCOPE)
+        same_aud_other_scope = account.token(config.MESSAGE_AUDIENCE, config.SCOPE_LOGIN)
         second = account.token(config.CHARGE_AUDIENCE, config.SCOPE_LOGIN)
+        self.assertNotEqual(first, same_aud_other_scope)
         self.assertNotEqual(first, second)
-        self.assertEqual(form(transport.calls[1][3])["audience"], config.CHARGE_AUDIENCE)
+        self.assertEqual(form(transport.calls[2][3])["audience"], config.CHARGE_AUDIENCE)
+
+    def test_http_401_evicts_cached_sub_token(self):
+        self.store()
+        transport = Replies([
+            reply({"access_token": fake_jwt(config.MESSAGE_AUDIENCE, NOW + 300, ["ALL"])}),
+            reply(status=401),
+            reply({"access_token": fake_jwt(config.MESSAGE_AUDIENCE, NOW + 300, ["ALL"])}),
+            reply({"code": 0}),
+        ])
+        account = self.load(transport)
+        with self.assertRaises(LixError):
+            account.get("/mms-api/v1-0/message", {}, config.MESSAGE_AUDIENCE, config.MESSAGE_SCOPE)
+        self.assertEqual(account.get("/mms-api/v1-0/message", {}, config.MESSAGE_AUDIENCE, config.MESSAGE_SCOPE), {"code": 0})
+        self.assertEqual(len(transport.calls), 4)
 
 
 class MainTokenTest(AccountCase):

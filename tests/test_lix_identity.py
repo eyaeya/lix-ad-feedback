@@ -130,6 +130,7 @@ class BootstrapTest(BootstrapCase):
             "expired": lambda payload: payload["data"]["keySuite"].update(validTo=NOW_MS),
             "future": lambda payload: payload["data"]["keySuite"].update(validFrom=NOW_MS + 1000),
             "bad-time": lambda payload: payload["data"]["keySuite"].update(validTo="private-invalid-expiration"),
+            "string-time": lambda payload: payload["data"]["keySuite"].update(validTo=str(NOW_MS + 3_600_000)),
             "bool-time": lambda payload: payload["data"]["keySuite"].update(validTo=True),
         }
         for name, break_it in problems.items():
@@ -198,7 +199,8 @@ class IdentityTest(unittest.TestCase):
         good = make_identity().to_json()
         broken = [None, [], {}, {**good, "version": 2}, {**good, "device_id": "short"}, {**good, "key_id": ""},
                   {**good, "hmac_key": encode(b"\x01" * 16)}, {**good, "hmac_key": "not base64!!"},
-                  {**good, "valid_to": "soon"}, {**good, "valid_to": True}, {**good, "api_version": 9}]
+                  {**good, "valid_to": "soon"}, {**good, "valid_to": str(NOW_MS + 1000)}, {**good, "valid_from": str(NOW_MS - 1000)},
+                  {**good, "valid_to": True}, {**good, "api_version": 9}]
         for data in broken:
             with self.subTest(data=data), self.assertRaises(ValueError):
                 identity.Identity.from_json(data)

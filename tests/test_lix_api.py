@@ -130,9 +130,16 @@ class VehiclesTest(AccountCase):
             basic(FAKE_VIN, plate="假A00000", nickname="主车", vehicleType="owned", vehicleRoleId=1),
             basic(FAKE_VIN_2, plate="假B11111", nickname="角色异常", vehicleType="owned", vehicleRoleId="99"),
             basic(FAKE_VIN_3, plate="假C22222", nickname="共享16", vehicleType="authorized", vehicleRoleId="16"),
+            # 非空但无法解析的 vehicleRoleId（如 4 位、含空格、非数字、布尔）必须标 unknown，绝不提升为 primary。
+            basic("E" * 17, plate="假D33333", nickname="角色格式异常", vehicleType="owned", vehicleRoleId="1000"),
+            basic("F" * 17, plate="假E44444", nickname="角色布尔异常", vehicleType="owned", vehicleRoleId=True),
+            # vehicleInfo.vehicleStatus 为 None 时回退到顶层 vehicleStatus（0 表示未交付，应当过滤）。
+            basic(FAKE_VIN_4, vehicleStatus=0, vehicleInfo={"vehicleNickname": "顶层未交付", "vehicleStatus": None}),
         ]}
         items = api.vehicles(self.load(support.Replies([LIST_TOKEN, reply(page)])))
-        self.assertEqual([item["key_role"] for item in items], ["primary", "unknown", "shared"])
+        self.assertEqual([(item["vin"], item["key_role"]) for item in items], [
+            (FAKE_VIN, "primary"), (FAKE_VIN_2, "unknown"), (FAKE_VIN_3, "shared"),
+            ("E" * 17, "unknown"), ("F" * 17, "unknown")])
 
     def test_fresh_cache_is_used_and_expires_after_a_day(self):
         self.store(main={"access_token": "fake-main-token", "refresh_token": "fake-refresh-token", "expires_at": NOW + 10 * 86400})
@@ -214,6 +221,12 @@ class VehiclesTest(AccountCase):
         self.assertIn("车辆", error.message)
         self.assertNotIn("private", error.message + str(error.payload))
         self.assertEqual(error.payload, {"stage": "vehicles.basics", "http_status": 503})
+        # 结构异常（含非列表的 plate group）也按 upstream 报告并保留 stage，不抛 TypeError。
+        self.store()
+        bad = support.Replies([LIST_TOKEN, reply({"data": "nope"}), CHARGE_TOKEN, reply({"data": {"vehicleControlCarList": 123}})])
+        with self.assertRaises(LixError) as caught:
+            api.vehicles(self.load(bad))
+        self.assertEqual((caught.exception.status, caught.exception.payload.get("stage")), ("upstream", "vehicles.basics"))
 
     def test_when_the_network_drops_both_vehicle_endpoints_the_error_keeps_what_is_known(self):
         self.store()

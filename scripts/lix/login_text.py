@@ -43,9 +43,13 @@ def request_sms(home, transport, phone, *, clock=time.time):
         raise
     if result["status"] == "captcha_required":
         return _captcha_stopped(home)
-    home.save_json(PENDING_FILE, {"version": PENDING_VERSION, "created_at": int(clock()), **flow.snapshot()})
-    return {"ok": True, "status": "sms_sent", "retry_after": result.get("retry_after"),
-            "expires_in": PENDING_LIFETIME, "next": "lix login --code <六位验证码>"}, EXIT_OK
+    home.save_json(PENDING_FILE, {
+        "version": PENDING_VERSION, "created_at": int(clock()), "device_id": signing.device_id, **flow.snapshot(),
+    })
+    payload = {"ok": True, "status": "sms_sent", "expires_in": PENDING_LIFETIME, "next": "lix login --code <六位验证码>"}
+    if result.get("retry_after") is not None:
+        payload["retry_after"] = result["retry_after"]
+    return payload, EXIT_OK
 
 
 def submit_code(home, transport, code, *, clock=time.time):
@@ -56,7 +60,7 @@ def submit_code(home, transport, code, *, clock=time.time):
     pending = _pending(home, clock)
     try:
         signing = Identity.from_json(home.load_json(IDENTITY_FILE))
-        if not signing.valid_at(clock() * 1000):
+        if not signing.valid_at(clock() * 1000) or pending.get("device_id") != signing.device_id:
             raise ValueError
         client = LoginClient(signing.device_id, transport, clock=clock)
         flow = SmsLogin.resume(client, pending, clock=clock)
@@ -75,6 +79,12 @@ def submit_code(home, transport, code, *, clock=time.time):
         return error.to_dict(), error.exit_code
     if result["status"] == "captcha_required":
         return _captcha_stopped(home)
+    if result["status"] == "sms_sent":
+        error = LixError("code_rejected", "验证码验证未通过，请核对后手动提交。", **{"next": "lix login --code <六位验证码>"})
+        return error.to_dict(), error.exit_code
+    if result["status"] != "complete" or not flow.credentials:
+        _discard(home)
+        raise LixError("upstream", "理想账号接口返回了未预期的登录状态，未自动重试。")
     account = session.Account(home, transport, device_id=signing.device_id, identity=signing, clock=clock)
     account.sign_in(flow.credentials, client.cookies())
     _discard(home)
@@ -85,7 +95,7 @@ def pending_status(home, *, clock=time.time):
     """进行中的对话式登录还剩多少秒；没有就返回 None。过期的进度顺手删掉。"""
     stored = home.load_json(PENDING_FILE)
     left = _seconds_left(stored, clock()) if stored is not None else None
-    if left is None or left < 0:
+    if left is None or not 0 <= left <= PENDING_LIFETIME:
         if stored is not None:
             home.delete(PENDING_FILE)
         return None

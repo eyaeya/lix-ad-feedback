@@ -32,7 +32,7 @@ ANNOTATION_PRIMARY_WITH_SHARED_NOTE = (
     "如需标注为其他车辆，可加 --plate、--nickname 或 --vin 指定。"
 )
 ANNOTATION_SINGLE_NOTE = "官方通知本身不带车辆信息；本次结果中的车架号按账号下的车辆默认标注，并非从通知中解析。"
-ROLE_UNAVAILABLE_NOTE = "当前退回到了车牌接口，未能获取可靠的主钥匙/共享车辆角色信息，未按列表顺序或昵称推断归属。"
+ROLE_UNAVAILABLE_NOTE = "当前车辆接口未能提供可靠的主钥匙/共享车辆角色信息，未按列表顺序或昵称推断归属。"
 EXPORT_NOTE = "上面这段文本就是这份登录的凭据（有效至 %s）。只交给本人，或本人信任的另一处 AI 助手去运行 lix import；不要写进日志或仓库。\n"
 NO_TEXT_MESSAGE = "没有收到要导入的登录文本。请用 --text 给出它，或者把它通过管道送到标准输入。"
 ROLE_LABELS = {"primary": "主钥匙", "shared": "共享/家庭钥匙", "unknown": "角色未知"}
@@ -253,7 +253,10 @@ def _status(run):
         return _emit(run.stdout, data)
     data = {
         "ok": True, "logged_in": True, **session.summary(account, run.clock()),
-        "identity_valid_to": feedback.format(datetime.fromtimestamp(account.identity.valid_to / 1000, config.TZ)),
+        "identity_valid_to": (
+            feedback.format(datetime.fromtimestamp(account.identity.valid_to / 1000, config.TZ))
+            if account.identity.valid_to is not None else None
+        ),
         "vehicles": len(account.session["vehicles"]["items"]),
     }
     ongoing = login_text.pending_status(run.home, clock=run.clock)
@@ -361,10 +364,12 @@ def _feedback(run):
     notes = [] if complete else [INCOMPLETE_NOTE]
     vehicle, vehicle_choice = None, None
     vehicle_annotation = {"source": "none", "from_notification": False}
-    if records:
+    explicit_selector = explicit_vin is not None or args.plate is not None or args.nickname is not None
+    if records or explicit_selector:
         vehicle, vehicle_annotation, vehicle_choice, extra_notes = _resolve_annotation(
             account, args, explicit_vin, len(records))
-        notes.extend(extra_notes)
+        if records or vehicle is None:
+            notes.extend(extra_notes)
     data = feedback.result(
         records, window, vehicle, complete=complete, now=now, oldest_first=args.oldest_first,
         vehicle_annotation=vehicle_annotation, vehicle_choice=vehicle_choice,
@@ -395,9 +400,17 @@ def _vehicle_label(data):
     name = vehicle["plate"] or "未登记"
     name += "（%s）· VIN " % vehicle["nickname"] if vehicle["nickname"] else " · VIN "
     name += vehicle["vin"]
+    tags = []
     role = ROLE_LABELS.get(vehicle.get("key_role"))
     if role and vehicle.get("key_role") in ("primary", "shared"):
-        name += "（%s）" % role
+        tags.append(role)
+    source = (data.get("vehicle_annotation") or {}).get("source")
+    if source == "explicit":
+        tags.append("指定标注")
+    elif source in ("default_primary", "default_single"):
+        tags.append("默认标注")
+    if tags:
+        name += "（%s）" % "，".join(tags)
     return name
 
 

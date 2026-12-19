@@ -63,8 +63,8 @@ _ROUTES = {
     ("api-app.lixiang.com", "GET"): frozenset({
         "/mms-api/v1-0/message", "/lcp-bff-app-api/plate-number/v1/list", "/saos-vehicle-api/v2-0/vehicles/basics"}),
 }
-# 提交短信验证码与人机验证证明：路径末段是服务端给的挑战编号。
-_CHALLENGE_REPLY = re.compile(r"^/api/challenge/li_user%3Alivis%3Amfa_verify/[A-Za-z0-9_.~-]+$")
+# 提交短信验证码与人机验证证明：路径末段是服务端给的挑战编号（排除 . 与 ..）。
+_CHALLENGE_REPLY = re.compile(r"^/api/challenge/li_user%3Alivis%3Amfa_verify/(?!\.{1,2}$)[A-Za-z0-9_.~-]+$")
 
 
 def ensure_allowed(method, url):

@@ -120,13 +120,9 @@ class Identity:
 
 
 def _number(value):
-    if isinstance(value, bool):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    try:
-        result = float(value)
-    except (ValueError, TypeError):
-        return None
-    return result if math.isfinite(result) else None
+    return value if math.isfinite(value) else None
 
 
 def build_key_suite_request(modulus, private, device_id, now_ms):

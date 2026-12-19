@@ -143,12 +143,12 @@ class _Flow:
         self.login = self.account = None
 
     def perform(self, action, data):
-        """执行登录的一步，返回 (给页面的 HTTP 状态码, 给页面的 JSON)。"""
+        """执行登录的一步，返回 (给页面的 HTTP 状态码, 给页面的 JSON, 本次调用是否进入终态)。"""
         if not self.lock.acquire(blocking=False):
-            return 409, {"detail": BUSY_DETAIL}
+            return 409, {"detail": BUSY_DETAIL}, False
         try:
             if self.view["status"] != {"start": "idle", "captcha": "captcha_required", "code": "sms_sent"}[action]:
-                return 409, {**self.view, "detail": WRONG_STEP_DETAIL}
+                return 409, {**self.view, "detail": WRONG_STEP_DETAIL}, False
             try:
                 return self._succeeded(self._step(action, data))
             except LixError as error:
@@ -173,14 +173,15 @@ class _Flow:
         return result
 
     def _succeeded(self, result):
-        self.view = dict(result)
+        view = dict(result)
         if result["status"] == "complete":
             summary = session.summary(self.account, self.clock())
-            self.view["expires_at"] = summary["expires_at"]
+            view["expires_at"] = summary["expires_at"]
             # 登录成功的同时给页面一段可以复制给另一处的文本（见 transfer.py），用户不用再回来找 Agent 要。
-            self.view["export"] = transfer.encode(*transfer.extract(self.home, self.transport, clock=self.clock))
+            view["export"] = transfer.encode(*transfer.extract(self.home, self.transport, clock=self.clock))
             self.outcome = ({"ok": True, "logged_in": True, **summary, "next": "lix feedback"}, EXIT_OK)
-        return 200, self.view
+        self.view = view
+        return 200, view, result["status"] in TERMINAL
 
     def _failed(self, error):
         # 验证码这一步遇到说不清的拒绝时，登录流程停在 sms_sent，由用户决定要不要手动再试。
@@ -196,14 +197,15 @@ class _Flow:
         self.view = view
         if stage == "stopped":
             self.outcome = (error.to_dict(), error.exit_code)
-        return {"rate_limited": 429, "code_rejected": 400}.get(error.status, 502), self.view
+        return {"rate_limited": 429, "code_rejected": 400}.get(error.status, 502), view, stage in TERMINAL
 
     def _crashed(self, error):
-        self.view = {"status": "stopped", "detail": UNEXPECTED_DETAIL}
+        view = {"status": "stopped", "detail": UNEXPECTED_DETAIL}
         self.outcome = ({"ok": False, "status": "error", "message": (
             "登录时工具遇到了没有预料到的错误（%s）。请重新运行 lix login；反复出现时把这个信息反馈给维护者。"
             % type(error).__name__)}, EXIT_UPSTREAM)
-        return 500, self.view
+        self.view = view
+        return 500, view, True
 
 
 class _Server(ThreadingHTTPServer):
@@ -260,15 +262,22 @@ class _Handler(BaseHTTPRequestHandler):
             self._api(action, data)
 
     def _page(self):
-        cookie = "%s=%s; Path=/; Max-Age=%d; HttpOnly; SameSite=Strict" % (COOKIE, self.server.flow.cookie, LOGIN_TIMEOUT)
+        cookie = "%s=%s; Path=/%s; Max-Age=%d; HttpOnly; SameSite=Strict" % (
+            COOKIE, self.server.flow.cookie, self.server.flow.token, LOGIN_TIMEOUT)
         self.server.flow.viewed.set()        # 只有带着正确 Host、走对路径的请求才会走到这里
         self._send(200, "text/html; charset=utf-8", PAGE.encode("utf-8"), [("Set-Cookie", cookie)])
 
     def _api(self, action, data):
-        status, payload = (200, self.server.flow.view) if action == "status" else self.server.flow.perform(action, data)
-        self._json(status, payload)
-        if payload.get("status") in TERMINAL:
-            self.server.flow.done.set()       # 响应已经写完，告诉主线程可以退出了
+        if action == "status":
+            status, payload, finished = 200, self.server.flow.view, False
+        else:
+            status, payload, finished = self.server.flow.perform(action, data)
+        try:
+            self._json(status, payload)
+        finally:
+            # 只有真正把状态推进到终态的那次 POST 才通知主线程退出；即使浏览器提前断开连接，也要放行退出。
+            if finished:
+                self.server.flow.done.set()
 
     def _read_json(self, action):
         """读出并校验页面提交的一项内容。不合规时回给页面一句说明并返回 None；不回显用户输入。"""
@@ -504,8 +513,11 @@ PAGE = r"""<!doctype html>
       }
       if (response.status === 429 || result.status === 'stopped') {
         locked = true; state = 'stopped';
+        const detail = typeof result.detail === 'string' && result.detail ? result.detail : '官方限制了这次请求。';
         const wait = Number(result.retry_after);
-        throw new Error(`${typeof result.detail === 'string' ? result.detail : '官方限制了这次请求。'}${wait > 0 ? `建议至少等待 ${Math.ceil(wait)} 秒。` : ''}本次登录已停止，不会自动重试。`);
+        const waitHint = wait > 0 && !detail.includes(`${Math.ceil(wait)} 秒`) ? `建议至少等待 ${Math.ceil(wait)} 秒。` : '';
+        const stopHint = detail.includes('已停止') ? '' : '本次登录已停止，不会自动重试。';
+        throw new Error(`${detail}${waitHint}${stopHint}`);
       }
       if (!response.ok) throw new Error(typeof result.detail === 'string' ? result.detail : `本机请求失败（HTTP ${response.status}）。请回到对话窗口查看。`);
       return result;

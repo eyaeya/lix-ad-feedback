@@ -126,7 +126,9 @@ class ImportTest(TransferCase):
     def test_import_makes_the_login_usable_elsewhere_without_any_request(self):
         text = self.export(vehicles={"items": [{"vin": "A" * 17, "plate": "假A00000", "nickname": "假车"}], "updated_at": NOW})
         target, transport = self.other_machine(), Replies([])
+        target.save_json(PENDING_FILE, {"version": 1, "created_at": NOW, "stage": "sms_sent"})
         transfer.install(target, *transfer.decode(text), clock=lambda: NOW)
+        self.assertIsNone(target.load_json(PENDING_FILE))
         account = session.Account.load(target, transport, clock=lambda: NOW)
         self.assertEqual(account.access_token(), "fake-main-token")
         self.assertEqual((account.device_id, account.identity), (FAKE_DEVICE_ID, make_identity()))

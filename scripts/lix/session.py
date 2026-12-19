@@ -371,6 +371,7 @@ class Account:
             refuse("rate_limited", "读取请求被限流，请按服务端给的等待时间再试。" if wait is not None
                    else "读取请求被限流，且服务端没有给出等待时间；已停止。", retry_after=wait)
         if status in (401, 403):
+            self._tokens.pop((audience, scope), None)
             refuse("upstream", "服务端拒绝了这次读取（HTTP %d）。刚换到的令牌被拒，多半是登录已失效；反复出现时请重新登录。" % status,
                    http_status=status)
         if status != 200:

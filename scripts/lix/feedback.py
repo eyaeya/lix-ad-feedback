@@ -19,7 +19,7 @@ from .errors import LixError
 
 AD_TYPE = 200
 TITLE = re.compile(r"^您(\d{1,2})月(\d{1,2})日(\d{1,2})点(\d{1,2})分的AD反馈成功$")
-SUMMARY_PREFIX = re.compile(r"^处理进度[:：]\s*\S+\s*反馈内容[:：]\s*")
+SUMMARY_PREFIX = re.compile(r"^处理进度[:：]\s*[^\r\n]+?\s*反馈内容[:：]\s*")
 MOMENT_FORMATS = ("%Y-%m-%d %H:%M", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d")
 
 # 相邻两条反馈不超过两小时算同一趟行程。

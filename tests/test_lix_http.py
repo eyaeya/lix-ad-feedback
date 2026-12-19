@@ -38,6 +38,8 @@ REFUSED = [
     ("GET", "https://api-app.lixiang.com/aisp-community-api/v1-0/group/channel/feedback?groupId=1"),
     ("DELETE", "https://api-app.lixiang.com/lcp-bff-app-api/plate-number/v1/list"),
     ("POST", "https://id.lixiang.com/api/challenge/li_user%3Alivis%3Amfa_verify/../login"),
+    ("POST", "https://id.lixiang.com/api/challenge/li_user%3Alivis%3Amfa_verify/.."),
+    ("POST", "https://id.lixiang.com/api/challenge/li_user%3Alivis%3Amfa_verify/."),
     ("POST", "https://id.lixiang.com/api/challenge/other-type/challenge-session"),
     ("GET", "https://id.lixiang.com/api/logout"),
     ("GET", "http://api-app.lixiang.com/mms-api/v1-0/message"),

@@ -98,9 +98,11 @@ class StatusTest(CliCase):
             "identity_valid_to": "2027-05-15 16:00", "vehicles": 1}, 0, []))
 
     def test_login_of_unknown_length_has_no_expiry_and_no_day_count(self):
+        self.home.save_json(IDENTITY_FILE, make_identity(valid_to=None).to_json())
         self.sign_in(main={"access_token": "fake-main-token", "refresh_token": "x", "expires_at": None})
         data, code, _ = self.run_json(["status"])
-        self.assertEqual((data["logged_in"], data["expires_at"], data["days_left"], code), (True, None, None, 0))
+        self.assertEqual((data["logged_in"], data["expires_at"], data["days_left"], data["identity_valid_to"], code),
+                         (True, None, None, None, 0))
 
     def test_login_whose_signing_identity_is_gone_says_why(self):
         self.sign_in()
@@ -262,6 +264,13 @@ class FeedbackTest(CliCase):
         data, code, transport = self.run_json(["feedback", "--plate", "假Z99999"], [MESSAGE_TOKEN, page([notice(at(15, "08:30"))])])
         self.assertEqual((data["status"], code, len(data["vehicles"]), data["count"]), ("vehicle_required", 4, 3, 1))
         self.assertEqual(data["next"], "lix feedback --plate <车牌>")
+        # 即使这段时间没有记录，显式拼错的车牌也会报错，不会静默当成“没有记录”。
+        data, code, _ = self.run_json(["feedback", "--plate", "假Z99999"], [MESSAGE_TOKEN, page([])])
+        self.assertEqual((data["status"], code, data["count"]), ("vehicle_required", 4, 0))
+        # 显式指定有效车牌且无记录时正常返回 0 条并带上标注车辆。
+        data, code, _ = self.run_json(["feedback", "--plate", "假A00000"], [MESSAGE_TOKEN, page([])])
+        self.assertEqual((code, data["count"], data["vehicle"], data["vehicle_annotation"]),
+                         (0, 0, CAR_1, {"source": "explicit", "from_notification": False}))
 
     def test_range_and_order_options_are_passed_through(self):
         self.sign_in(vehicles=self.cached([CAR_1]))
@@ -293,7 +302,7 @@ class FeedbackTest(CliCase):
         text, err, code, _ = self.run_cli(["feedback", "--format", "markdown"], [MESSAGE_TOKEN, page(items)])
         self.assertEqual((code, err), (0, ""))
         self.assertIn("# 理想 AD 反馈记录", text)
-        self.assertEqual(text.splitlines()[2], "车辆：假A00000（假车一）· VIN " + FAKE_VIN + "（主钥匙）")
+        self.assertEqual(text.splitlines()[2], "车辆：假A00000（假车一）· VIN " + FAKE_VIN + "（主钥匙，默认标注）")
         self.assertIn("2027-01-15 00:00 至 2027-01-15 16:00", text)
         self.assertIn("| 2027-01-15 08:30 | 带竖线\\|和<br>换行的假反馈 |", text)
         self.assertIn("| 2027-01-15 07:00 | 第二条 |", text)
@@ -308,7 +317,7 @@ class FeedbackTest(CliCase):
         items = [notice(at(15, "08:30"), "新的"), notice(at(15, "07:00"), "旧的")]
         text, _, code, _ = self.run_cli(["feedback", "--format", "markdown", "--oldest-first"], [MESSAGE_TOKEN, page(items)])
         self.assertEqual(code, 0)
-        self.assertEqual(text.splitlines()[2], "车辆：假A00000 · VIN " + FAKE_VIN + "（主钥匙）")
+        self.assertEqual(text.splitlines()[2], "车辆：假A00000 · VIN " + FAKE_VIN + "（主钥匙，默认标注）")
         self.assertIn("共 2 条，最早在前。", text)
         self.assertLess(text.index("| 2027-01-15 07:00 | 旧的 |"), text.index("| 2027-01-15 08:30 | 新的 |"))
 

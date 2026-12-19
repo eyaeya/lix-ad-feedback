@@ -16,6 +16,7 @@ import threading
 import time
 from types import SimpleNamespace
 import unittest
+from unittest import mock
 import urllib.error
 import urllib.request
 from urllib.parse import parse_qs, urlsplit
@@ -151,6 +152,7 @@ class AccessTest(PageCase):
                          ("no-store", "no-referrer", "DENY"))
         self.assertIn("HttpOnly", headers["Set-Cookie"])
         self.assertIn("samesite=strict", headers["Set-Cookie"].lower())
+        self.assertIn("Path=" + launch.token, headers["Set-Cookie"])
         page = raw.decode()
         for text in ('<meta name="referrer" content="no-referrer">', '<link rel="icon" href="data:,">',
                      "发送验证码", "短信验证码"):
@@ -162,6 +164,10 @@ class AccessTest(PageCase):
         self.assertNotIn("<script src=", page)
         self.assertNotIn(launch.token[1:], page)
         self.assertEqual(browser.json(launch.url + "/status"), (200, {"status": "idle"}))
+        # GET /status 不应提前触发服务退出（避免与正在写回 export 的 POST 响应竞争）。
+        with mock.patch.object(login_page, "TERMINAL", ("idle", "complete", "stopped")):
+            self.assertEqual(browser.json(launch.url + "/status"), (200, {"status": "idle"}))
+            self.assertTrue(launch.thread.is_alive())
         for path in ("/", "/status", launch.token + "x", launch.token + "/unknown", "/start"):
             with self.subTest(path=path):
                 self.assertEqual(browser.call(launch.origin + path)[0], 404)
@@ -395,6 +401,26 @@ class LifecycleTest(PageCase):
         with socket.socket() as probe:
             probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             probe.bind(("127.0.0.1", urlsplit(launch.url).port))
+
+    def test_client_disconnect_on_terminal_post_still_finishes_login_without_hanging(self):
+        launch = self.launch(timeout=5)
+        launch.transport.items.extend(login_replies(launch.transport))
+        browser = Browser()
+        browser.call(launch.url)
+        browser.json(launch.url + "/start", {"phone": FAKE_PHONE})
+        with mock.patch.object(login_page._Handler, "_json", side_effect=BrokenPipeError("gone")):
+            try:
+                browser.call(launch.url + "/code", {"code": FAKE_CODE})
+            except OSError:
+                pass
+        payload, code = self.finish(launch)
+        self.assertEqual((payload["ok"], payload["logged_in"], code), (True, True, EXIT_OK))
+
+    def test_wrong_step_409_never_signals_terminal_completion(self):
+        flow = login_page._Flow(self.home, Replies(), lambda: NOW)
+        flow.view = {"status": "complete"}
+        status, payload, finished = flow.perform("start", {"phone": FAKE_PHONE})
+        self.assertEqual((status, payload["status"], finished), (409, "complete", False))
 
     def test_opener_that_reports_success_without_loading_the_page_does_not_keep_the_login_waiting(self):
         # Linux 上的 xdg-open 这类打开器：命令启动了就算成功，页面有没有真的打开它不管。

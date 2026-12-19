@@ -159,6 +159,12 @@ async function fixture(initial = { status: 'idle' }) {
     assert.ok(env.controls.every(control => control.disabled));
     assert.ok(env.node('message').textContent.includes('停止'));
   }
+  // 后端 429 detail 已带等待秒数与“已停止”时，前端不重复拼接。
+  const dedup = await fixture();
+  dedup.responses.push({ status: 429, payload: { status: 'stopped', detail: '服务端限制请求，已停止，未自动重试；服务端建议至少等待 120 秒', retry_after: 120 } });
+  await dedup.evaluate("perform(() => request('start', { phone: '" + PHONE + "' }))");
+  assert.equal(dedup.node('message').textContent.split('120 秒').length - 1, 1);
+  assert.equal(dedup.node('message').textContent.split('已停止').length - 1, 1);
   for (const failure of [() => { throw Error('connection lost'); }, { status: 200, invalidJSON: true }]) {
     const env = await fixture();
     env.responses.push(failure);

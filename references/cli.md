@@ -95,7 +95,7 @@ python3 <skill 目录>/scripts/lix.py <命令> [参数]
 |---|---|
 | `reason` | 没登录、但这台机器上存过一份登录时出现，说明它为什么不可用 |
 | `expires_at` / `days_left` | 登录的到期时间与剩余的整天数。官方没给到期时间时两者都是 `null` |
-| `identity_valid_to` | 设备签名身份的到期时间 |
+| `identity_valid_to` | 设备签名身份的到期时间。官方没给时为 `null` |
 | `vehicles` | 上次取到的车辆数。`0` 可能只是还没取过（登录之后、第一次查车辆之前），不代表账号下没有车 |
 | `pending_login` | 有一轮对话式登录进行到“等验证码”时出现：`{"status": "sms_sent", "expires_in": 剩余秒数}` |
 | `checked` | 加了 `--check` 且通过时为 `true`：向官方确认过这份登录还能用 |
@@ -188,7 +188,7 @@ python3 <skill 目录>/scripts/lix.py <命令> [参数]
   "ok": true,
   "generated_at": "2026-12-19 10:30",
   "timezone": "Asia/Shanghai",
-  "range": {"from": "2026-12-18 00:00", "to": "2026-12-19 10:30", "kind": "today", "merged": true},
+  "range": {"from": "2026-12-19 00:00", "to": "2026-12-19 10:30", "kind": "today", "merged": true},
   "complete": true,
   "count": 3,
   "vehicle": {"vin": "…", "plate": "浙A12345", "nickname": "豆豆", "key_role": "primary"},
@@ -224,14 +224,14 @@ python3 <skill 目录>/scripts/lix.py <命令> [参数]
   - 账号下恰好只有一辆主钥匙车（即使同时有多辆共享/家庭钥匙车），自动用这辆主钥匙车作默认标注；
   - 账号下只有一辆车，直接用它作默认标注；
   - 有多辆主钥匙车、只有多辆共享车、或退回到车牌接口无法区分角色时，**直接返回全部记录**（退出码 0，`vehicle` 和 `records[].vin` 为 `null`），并在 `vehicle_choice` 里给出候选清单和 `next` 命令，不凭列表顺序或昵称猜测。
-  - 显式给出 `--plate`、`--vin` 或 `--nickname` 时，始终优先采用显式指定；仅当指定的车没找到或昵称对应不止一辆车时，返回退出码 4（`vehicle_required`），带 `vehicles`、`count` 和 `next`。
+  - 显式给出 `--plate`、`--vin` 或 `--nickname` 时，始终优先校验并采用显式指定（即使这段时间没有记录，也会校验指定的车牌或昵称是否存在，避免把拼错的车牌误当作“没有记录”）；仅当指定的车没找到或昵称对应不止一辆车时，返回退出码 4（`vehicle_required`），带 `vehicles`、`count` 和 `next`。
 
 **纯文本输出**（`--format text`，逐条列出，不用表格）：
 
 ```text
 理想 AD 反馈记录
-车辆：浙A12345（豆豆）· VIN …（主钥匙）
-时间：2026-12-18 00:00 至 2026-12-19 10:30（含跨午夜同一趟行程里的记录）
+车辆：浙A12345（豆豆）· VIN …（主钥匙，默认标注）
+时间：2026-12-19 00:00 至 2026-12-19 10:30（含跨午夜同一趟行程里的记录）
 
 共 3 条，最新在前。
 
@@ -244,8 +244,8 @@ python3 <skill 目录>/scripts/lix.py <命令> [参数]
 ```markdown
 # 理想 AD 反馈记录
 
-车辆：浙A12345（豆豆）· VIN …（主钥匙）
-时间：2026-12-18 00:00 至 2026-12-19 10:30（含跨午夜同一趟行程里的记录）
+车辆：浙A12345（豆豆）· VIN …（主钥匙，默认标注）
+时间：2026-12-19 00:00 至 2026-12-19 10:30（含跨午夜同一趟行程里的记录）
 
 共 3 条，最新在前。
 
@@ -287,5 +287,5 @@ python3 <skill 目录>/scripts/lix.py <命令> [参数]
 ## lix --version
 
 ```json
-{"ok": true, "version": "0.2.0"}
+{"ok": true, "version": "0.2.1"}
 ```

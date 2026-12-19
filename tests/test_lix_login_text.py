@@ -19,7 +19,7 @@ SSO = reply(status=300, headers=[("Set-Cookie", "sso_token=fake-chat-sso; Path=/
 ASKED = {"ok": True, "status": "sms_sent", "retry_after": 60, "expires_in": 600, "next": "lix login --code <六位验证码>"}
 LOGGED_IN = {"ok": True, "logged_in": True, "expires_at": "2027-04-15 16:00", "days_left": 90, "next": "lix feedback"}
 CAPTCHA_STOP = {"ok": False, "status": "captcha_required", "message": login_text.CAPTCHA_MESSAGE, "next": "lix import"}
-PENDING_KEYS = ["cid", "code_submitted", "cookies", "created_at", "phone", "stage", "state", "verifier", "version"]
+PENDING_KEYS = ["cid", "code_submitted", "cookies", "created_at", "device_id", "phone", "stage", "state", "verifier", "version"]
 
 
 class PendingCase(unittest.TestCase):
@@ -59,10 +59,16 @@ class AskForSmsTest(PendingCase):
         self.assertEqual(self.ask(transport), (ASKED, EXIT_OK))
         stored = self.pending()
         self.assertEqual(sorted(stored), PENDING_KEYS)
-        self.assertEqual((stored["version"], stored["created_at"], stored["stage"], stored["phone"]),
-                         (1, NOW, "sms_sent", "+86" + FAKE_PHONE))
+        self.assertEqual((stored["version"], stored["created_at"], stored["device_id"], stored["stage"], stored["phone"]),
+                         (1, NOW, FAKE_DEVICE_ID, "sms_sent", "+86" + FAKE_PHONE))
         self.assertEqual([cookie["value"] for cookie in stored["cookies"]], ["fake-chat-sso"])
         self.assertIsNone(self.home.load_json(SESSION_FILE))
+
+    def test_retry_after_is_omitted_when_server_does_not_provide_one(self):
+        transport = Replies(setup_replies({"cid": "challenge-session", "requires": {"verify_code": True}}, first=SSO))
+        payload, code = self.ask(transport)
+        self.assertEqual(code, EXIT_OK)
+        self.assertNotIn("retry_after", payload)
 
     def test_captcha_cannot_be_done_in_a_conversation_so_it_stops_and_points_to_the_other_way(self):
         transport = Replies(setup_replies(CAPTCHA, first=SSO))
@@ -127,6 +133,15 @@ class GiveCodeTest(PendingCase):
         self.now += 30
         self.assertEqual(self.give(transport), (LOGGED_IN, EXIT_OK))
 
+    def test_http_200_requiring_verify_code_again_is_treated_as_code_rejected(self):
+        asked = self.begun()
+        transport = Replies([reply({"cid": "challenge-session", "requires": {"verify_code": True}})] + self.finish_replies(asked))
+        payload, code = self.give(transport, "111111")
+        self.assertEqual((payload["ok"], payload["status"], code, payload["next"]),
+                         (False, "code_rejected", EXIT_USAGE, "lix login --code <六位验证码>"))
+        self.assertEqual(self.pending()["stage"], "sms_sent")
+        self.assertEqual(self.give(transport), (LOGGED_IN, EXIT_OK))
+
     def test_captcha_after_the_code_stops_and_clears_the_progress(self):
         self.begun()
         self.assertEqual(self.give(Replies([reply(CAPTCHA)])), (CAPTCHA_STOP, EXIT_CAPTCHA_REQUIRED))
@@ -163,6 +178,13 @@ class GiveCodeTest(PendingCase):
             self.give(transport)
         self.assertEqual((caught.exception.status, transport.calls), ("usage", []))
         self.assertIsNone(self.home.load_json(IDENTITY_FILE))       # 不会在这里另申请一个身份
+        # 签名身份被换成了另一台设备时也要拒绝继续。
+        self.home.save_json(IDENTITY_FILE, make_identity().to_json())
+        self.begun()
+        self.home.save_json(IDENTITY_FILE, make_identity(device_id="f" * 32).to_json())
+        with self.assertRaises(LixError) as caught:
+            self.give(Replies())
+        self.assertEqual((caught.exception.status, self.pending()), ("usage", None))
 
     def test_rate_limit_clears_the_progress_and_keeps_the_wait_time(self):
         self.begun()
@@ -186,6 +208,11 @@ class PendingStatusTest(PendingCase):
         self.assertEqual(login_text.pending_status(self.home, clock=self.clock), {"status": "sms_sent", "expires_in": 560})
         self.now += 561
         self.assertEqual(login_text.pending_status(self.home, clock=self.clock), None)
+        self.assertIsNone(self.pending())
+        # 系统时钟倒退导致 created_at 在未来时同样视为无效并清理。
+        self.begun()
+        self.now -= 10
+        self.assertIsNone(login_text.pending_status(self.home, clock=self.clock))
         self.assertIsNone(self.pending())
 
 

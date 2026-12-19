@@ -120,4 +120,5 @@ def install(home, session_data, identity_data, *, clock, replace=False):
     # 先写身份、后写会话：会话文件是“这份登录生效”的标志。中间断电只会留下一份对不上的组合，读取时会被判为没有登录。
     home.save_json(config.IDENTITY_FILE, identity.to_json())
     home.save_json(config.SESSION_FILE, stored)
+    home.delete(config.PENDING_FILE)         # 之前对话式登录做到一半的进度随之作废
     return stored
