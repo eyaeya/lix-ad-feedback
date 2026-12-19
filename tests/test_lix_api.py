@@ -9,7 +9,7 @@ from urllib.parse import parse_qs, urlsplit
 import lix_test_support as support
 from lix_test_support import FAKE_VIN, FAKE_VIN_2
 from lix_test_support import reply
-from lix import api, config, feedback
+from lix import api, config, feedback, http
 from lix.errors import EXIT_VEHICLE_REQUIRED, LixError
 from test_lix_account import NOW, AccountCase
 
@@ -83,6 +83,18 @@ class NoticePageTest(AccountCase):
         del payload["data"]["totalPages"]
         page = api.notice_page(self.load(support.Replies([CHARGE_TOKEN, reply(payload)])), 0)
         self.assertEqual(page, feedback.Page([{"messageId": "fake-m1"}], None))
+
+    def test_a_page_the_network_keeps_dropping_is_reported_by_its_page_number(self):
+        self.store()
+        transport = support.Replies([CHARGE_TOKEN] + [http.NetworkError("reset")] * 3)
+        account = self.load(transport)
+        account.pause = lambda seconds: None
+        with self.assertRaises(LixError) as caught:
+            api.notice_page(account, 2)                 # 接口的页码从 0 数；报错里给人看的页号从 1 数
+        error = caught.exception
+        self.assertEqual(error.status, "upstream")
+        self.assertEqual(error.payload, {"stage": "feedback.page", "page": 3, "reason": "reset", "retryable": True})
+        self.assertIn("通知列表第 3 页", error.message)
 
 
 class VehiclesTest(AccountCase):
@@ -162,6 +174,22 @@ class VehiclesTest(AccountCase):
         self.assertEqual(error.status, "upstream")
         self.assertIn("车辆", error.message)
         self.assertNotIn("private", error.message + str(error.payload))
+        self.assertEqual(error.payload, {"stage": "vehicles.plate_list", "http_status": 503})
+
+    def test_when_the_network_drops_both_vehicle_endpoints_the_error_keeps_what_is_known(self):
+        self.store()
+        dropped = http.NetworkError("timeout")
+        transport = support.Replies([CHARGE_TOKEN] + [dropped] * 3 + [LIST_TOKEN] + [dropped] * 3)
+        account = self.load(transport)
+        account.pause = lambda seconds: None
+        with self.assertRaises(LixError) as caught:
+            api.vehicles(account)
+        error = caught.exception
+        self.assertEqual((error.status, len(transport.calls)), ("upstream", 8))
+        self.assertEqual((error.payload["stage"], error.payload["reason"], error.payload["retryable"]),
+                         ("vehicles.plate_list", "timeout", True))
+        self.assertIn("车辆", error.message)
+        self.assertNotIn("自动重试", error.message)
 
     def test_login_rejection_from_the_exchange_is_not_masked_by_the_fallback(self):
         self.store()

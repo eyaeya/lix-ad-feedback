@@ -18,11 +18,12 @@ VEHICLE_PAGE_SIZE = 10
 
 
 def notice_page(account, page_number):
-    """通知列表的一页：category=notice、status=3、每页 50 条。"""
+    """通知列表的一页：category=notice、status=3、每页 50 条。接口的页码从 0 数；报错里给人看的页号从 1 数。"""
     data = account.get(MESSAGE_PATH, {
         "status": 3, "channelType": 1, "appId": "chj_app_m01",
         "pageNumber": page_number, "pageSize": config.MESSAGE_PAGE_SIZE, "category": "notice",
-    }, config.MESSAGE_AUDIENCE, config.MESSAGE_SCOPE)
+    }, config.MESSAGE_AUDIENCE, config.MESSAGE_SCOPE,
+        stage="feedback.page", subject="通知列表第 %d 页" % (page_number + 1), page=page_number + 1)
     body = data.get("data")
     elements = body.get("elements") if isinstance(body, dict) else None
     if not isinstance(elements, list):
@@ -48,7 +49,8 @@ def vehicles(account, *, refresh=False, max_age=VEHICLE_CACHE_SECONDS):
         except LixError as second:
             if second.status != "upstream":
                 raise
-            raise LixError("upstream", "没有取到车辆列表：车牌接口和车辆列表接口都没有成功；未自动重试。") from None
+            # 两个接口都没成功：说清楚没取到，并把第一个错误的细节（是哪一步、为什么）带上。
+            raise LixError("upstream", "没有取到车辆列表：车牌接口和车辆列表接口都没有成功。", **first.payload) from None
     account.remember_vehicles(items)
     return items
 
@@ -62,7 +64,8 @@ def _item(vin, plate, nickname):
 
 
 def _plate_list(account):
-    data = account.get(PLATE_LIST_PATH, {}, config.CHARGE_AUDIENCE, config.SCOPE_LOGIN, session_header=True)
+    data = account.get(PLATE_LIST_PATH, {}, config.CHARGE_AUDIENCE, config.SCOPE_LOGIN, session_header=True,
+                       stage="vehicles.plate_list", subject="车牌列表")
     body = data.get("data")
     if not isinstance(body, dict):
         raise LixError("upstream", "车牌接口返回的结构和已知的不一样；未继续。")
@@ -88,7 +91,8 @@ def _vehicle_basics(account):
         data = account.get(VEHICLE_BASICS_PATH, {
             "types": "owned,transferring,authorized,inviting", "roleIds": "1,10,11,13,15",
             "vehicleInfo": "true", "offset": offset, "locked": 0, "limit": VEHICLE_PAGE_SIZE,
-        }, config.VEHICLE_LIST_AUDIENCE, config.SCOPE_LOGIN, session_header=True)
+        }, config.VEHICLE_LIST_AUDIENCE, config.SCOPE_LOGIN, session_header=True,
+            stage="vehicles.basics", subject="车辆列表")
         page = data.get("data")
         if not isinstance(page, list):
             raise LixError("upstream", "车辆列表接口返回的结构和已知的不一样；未继续。")

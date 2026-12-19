@@ -38,7 +38,7 @@ class _Parser(argparse.ArgumentParser):
 
 
 class Run(NamedTuple):
-    """一次命令运行里共用的东西：解析好的参数、数据目录、传输层、时钟、输入输出流、打开浏览器的方法。"""
+    """一次命令运行里共用的东西：解析好的参数、数据目录、传输层、时钟、输入输出流、打开浏览器的方法、重发前的等待。"""
 
     args: object
     home: Home
@@ -48,6 +48,7 @@ class Run(NamedTuple):
     stdout: object
     stderr: object
     open_browser: object
+    pause: object
 
 
 def _port(text):
@@ -128,8 +129,8 @@ class _Logging:
         label = "%s %s%s" % (method.upper(), target.hostname, path)
         try:
             response = self.inner(method, url, headers, body)
-        except http.NetworkError:
-            self._write(label + " 网络错误，结果未知")
+        except http.NetworkError as error:
+            self._write(label + " 网络没有完成（%s）" % error.reason)
             raise
         self._write(label + " " + str(response[0]))
         return response
@@ -139,7 +140,8 @@ class _Logging:
         self.stream.flush()
 
 
-def main(argv=None, *, stdin=None, stdout=None, stderr=None, home=None, transport=None, clock=time.time, open_browser=None):
+def main(argv=None, *, stdin=None, stdout=None, stderr=None, home=None, transport=None, clock=time.time, open_browser=None,
+         pause=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     stdin, stdout, stderr = stdin or sys.stdin, stdout or sys.stdout, stderr or sys.stderr
     for stream in (stdin, stdout, stderr):
@@ -156,7 +158,7 @@ def main(argv=None, *, stdin=None, stdout=None, stderr=None, home=None, transpor
             raise LixError("usage", "没有指定命令。运行 lix --help 查看用法。")
         verbose = args.verbose
         wire = _Logging(transport or http.RealTransport(), stderr) if verbose else (transport or http.RealTransport())
-        return COMMANDS[args.command](Run(args, resolve_home(home, args.home), wire, clock, stdin, stdout, stderr, open_browser))
+        return COMMANDS[args.command](Run(args, resolve_home(home, args.home), wire, clock, stdin, stdout, stderr, open_browser, pause))
     except LixError as error:
         return _emit(stdout, error.to_dict(), error.exit_code)
     except KeyboardInterrupt:
@@ -176,7 +178,10 @@ def _now(clock):
 
 
 def _account(run):
-    return session.Account.load(run.home, run.transport, clock=run.clock)
+    account = session.Account.load(run.home, run.transport, clock=run.clock)
+    if run.pause is not None:              # 测试里换成一个只做记录的等待
+        account.pause = run.pause
+    return account
 
 
 # ---- login ----

@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 
 import lix_test_support as support
 from lix_test_support import FAKE_CODE, FAKE_PHONE, FAKE_VIN, FAKE_VIN_2, reply
-from lix import cli, config
+from lix import cli, config, http
 from lix.session import IDENTITY_FILE, PENDING_FILE, SESSION_FILE, Home
 from test_lix_account import MAIN_TOKEN, NOW, make_identity, saved
 from test_lix_api import CHARGE_TOKEN, FAKE_VIN_3, LIST_TOKEN, PLATE_PAGE, messages
@@ -58,11 +58,11 @@ class CliCase(unittest.TestCase):
     def cached(self, items):
         return {"items": items, "updated_at": NOW}
 
-    def run_cli(self, argv, replies=(), transport=None, open_browser=None, home=None, stdin=None):
+    def run_cli(self, argv, replies=(), transport=None, open_browser=None, home=None, stdin=None, pause=None):
         transport = transport or support.Replies(list(replies))
         out, err, stdin = io.StringIO(), io.StringIO(), stdin if stdin is not None else io.StringIO()
         code = cli.main(argv, stdin=stdin, stdout=out, stderr=err, home=(home or self.home).path, transport=transport,
-                        clock=lambda: NOW, open_browser=open_browser)
+                        clock=lambda: NOW, open_browser=open_browser, pause=pause)
         return out.getvalue(), err.getvalue(), code, transport
 
     def run_json(self, argv, replies=(), **options):
@@ -313,6 +313,55 @@ class FeedbackTest(CliCase):
             with self.subTest(argv=argv):
                 data, code, transport = self.run_json(argv, [MESSAGE_TOKEN, page([])])
                 self.assertEqual((data["ok"], data["status"], code, transport.calls), (False, "usage", 2, []))
+
+
+class NetworkHiccupsTest(CliCase):
+    """云主机上网络会偶发断开：查询要能扛过去；扛不过去时要说清楚卡在哪一步、接下来能不能重新运行。"""
+
+    def setUp(self):
+        super().setUp()
+        self.sign_in(vehicles=self.cached([CAR_1]))
+        self.pauses = []                       # 重发之前的等待：测试里不真的等，只记下本来要等多久
+
+    def run_cli(self, argv, replies=(), **options):
+        return super().run_cli(argv, replies, pause=self.pauses.append, **options)
+
+    def test_feedback_survives_a_dropped_request_without_making_a_fuss(self):
+        data, code, transport = self.run_json(["feedback"], [MESSAGE_TOKEN, http.NetworkError("reset"), page([notice(at(15, "08:30"))])])
+        self.assertEqual((data["ok"], data["count"], code), (True, 1, 0))
+        self.assertEqual([path_of(call) for call in transport.calls],
+                         ["/api/auth", "/mms-api/v1-0/message", "/mms-api/v1-0/message"])
+        self.assertEqual(self.pauses, [1.0])
+
+    def test_when_the_network_stays_down_the_error_names_the_step_and_says_it_is_safe_to_run_again(self):
+        dropped = http.NetworkError("timeout")
+        data, code, transport = self.run_json(["feedback"], [MESSAGE_TOKEN] + [dropped] * 3)   # 换票成功，通知这一页三次都没取到
+        self.assertEqual(data, {"ok": False, "status": "upstream", "retryable": True, "stage": "feedback.page", "page": 1, "reason": "timeout",
+                                "message": "通知列表第 1 页没有完成：连接超时。已自动重试 2 次，仍未成功；稍后重新运行是安全的。"})
+        self.assertEqual((code, len(transport.calls), self.pauses), (6, 4, [1.0, 4.0]))
+
+    def test_check_names_the_exchange_when_it_never_completes(self):
+        data, code, transport = self.run_json(["status", "--check"], [http.NetworkError("tls")] * 3)
+        self.assertEqual((data, code), ({"ok": False, "status": "upstream", "retryable": True, "stage": "auth.token", "reason": "tls",
+                                         "message": "换票请求没有完成：安全连接没有建立起来。已自动重试 2 次，仍未成功；稍后重新运行是安全的。"}, 6))
+        self.assertEqual(len(transport.calls), 3)
+
+    def test_official_refusals_still_stop_at_once(self):
+        for outcome in (reply(status=429, headers={"Retry-After": "30"}), reply(status=500), reply(status=403)):
+            with self.subTest(outcome=outcome[:1]):
+                data, code, transport = self.run_json(["feedback"], [MESSAGE_TOKEN, outcome])
+                self.assertEqual((data["status"], code), ("rate_limited" if outcome[0] == 429 else "upstream", 5 if outcome[0] == 429 else 6))
+                self.assertNotIn("retryable", data)
+                self.assertEqual(len(transport.calls), 2)
+        self.assertEqual(self.pauses, [])
+
+    def test_verbose_log_lists_every_attempt(self):
+        _, err, code, _ = self.run_cli(["feedback", "--verbose"], [MESSAGE_TOKEN, http.NetworkError("reset"), page([])])
+        self.assertEqual(code, 0)
+        self.assertEqual([line.split(" ", 1)[1] for line in err.strip().splitlines()], [
+            "id.lixiang.com/api/auth 200",
+            "api-app.lixiang.com/mms-api/v1-0/message 网络没有完成（reset）",
+            "api-app.lixiang.com/mms-api/v1-0/message 200"])
 
 
 class LoginTest(CliCase):

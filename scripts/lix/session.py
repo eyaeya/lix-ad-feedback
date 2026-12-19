@@ -22,6 +22,14 @@ SESSION_VERSION = 1
 RENEW_MARGIN = 120
 TOKEN_MARGIN = 30
 
+# 只读请求遇到网络没完成时的有限重试。云主机上偶发的超时和断开很常见，一次就放弃会让一次查询半途而废；
+# 读接口和换票不改任何东西，重发是安全的。登录各步、申请签名身份、续期主令牌会改东西或说不清结果，不重发。
+RETRIES_PER_REQUEST = 2              # 单个请求最多再发这么多次
+RETRY_DELAYS = (1.0, 4.0)            # 每次重发之前等多少秒
+RETRY_BUDGET = 4                     # 一次运行里所有请求加起来最多重发这么多次，免得一条命令拖得太久
+REASONS = {"timeout": "连接超时", "reset": "连接被断开", "tls": "安全连接没有建立起来",
+           "response": "响应不完整", "connection": "连不上服务器"}
+
 
 def _chmod(path, mode):
     try:
@@ -147,9 +155,11 @@ class Account:
     令牌只在内存里用；会话文件在续期成功后更新。这里不登录，登录由 login 模块完成后交给 sign_in。
     """
 
-    def __init__(self, home, transport, *, device_id, identity, clock=time.time):
+    def __init__(self, home, transport, *, device_id, identity, clock=time.time, pause=time.sleep):
         self.home, self.transport, self.clock = home, transport, clock
         self.device_id, self.identity = device_id, identity
+        self.pause = pause                 # 重发之前的等待；测试里换成只做记录的
+        self.retries_left = RETRY_BUDGET
         self.session = None
         self.client = None
         self._tokens = {}
@@ -246,7 +256,7 @@ class Account:
         result = self._auth_request("换票", "/api/auth", {
             "prompt": "none", "redirect_uri": config.APP_REDIRECT_URI, "scope": scope, "response_type": "token",
             "device_id": self.device_id, "audience": audience, "client_id": config.APP_CLIENT_ID,
-        }, borrowed_client=True)
+        }, borrowed_client=True, retry=True)
         access = result.get("access_token")
         if not isinstance(access, str) or not access:
             raise LixError("upstream", "授权响应缺少有效令牌，未继续。")
@@ -260,19 +270,54 @@ class Account:
         self._tokens[audience] = (access, expires)
         return access
 
-    def _auth_request(self, step, path, data, *, borrowed_client=False):
-        """向授权端点发一个请求，并把结果归类。不重试。"""
-        headers = None
-        if borrowed_client:
-            # 车辆列表、消息等受众的令牌要用主 App 的登录位换，靠保存的 Cookie 证明已登录。
-            headers = {"idaas-data": ("model_name=Pixel 6;device_model=;device_id=" + self.device_id
-                                      + ";app_version=" + config.APP_VERSION + ";client_id=" + config.APP_CLIENT_ID
-                                      + ";sdk_version=" + config.SDK_VERSION
-                                      + ";timestamp=" + str(int(self.clock() * 1000)))}
-        try:
-            status, response_headers, body = self.client.request(path, data=data, headers=headers)
-        except http.NetworkError:
-            raise LixError("upstream", step + "请求结果未知，未自动重发。") from None
+    def _send(self, what, request, stage, **details):
+        """发一个只读请求。网络没完成时有限次重发；最终没有完成，就报告是哪一步、为什么，并说明稍后重新运行是安全的。
+
+        request 每次都重新构造请求，所以重发时带着新的时间戳、随机数和签名。
+        """
+        tries = 0
+        while True:
+            try:
+                return request()
+            except http.NetworkError as error:
+                if tries >= RETRIES_PER_REQUEST or self.retries_left <= 0:
+                    how = ("已自动重试 %d 次，仍未成功" % tries if tries >= RETRIES_PER_REQUEST else
+                           "已自动重试 %d 次，这次运行里的重试次数已经用完" % tries if tries else
+                           "这次运行里的自动重试次数已经用完，没有再试")
+                    raise LixError("upstream", "%s没有完成：%s。%s；稍后重新运行是安全的。" % (
+                        what, REASONS.get(error.reason, REASONS["connection"]), how),
+                        stage=stage, reason=error.reason, retryable=True, **details) from None
+                self.pause(RETRY_DELAYS[tries])
+                tries += 1
+                self.retries_left -= 1
+
+    def _auth_request(self, step, path, data, *, borrowed_client=False, retry=False):
+        """向授权端点发一个请求，并把结果归类。
+
+        换票（retry）不改任何东西，网络没完成时会有限次重发。续期主令牌会改令牌，结果说不清的时候不重发，
+        留给下一次运行再用保存的刷新令牌试。限流、被拒绝、要求重新登录，这两种情况都照旧不重发。
+        """
+        stage = "auth.token" if retry else "auth.renew"
+
+        def send():
+            headers = None
+            if borrowed_client:
+                # 车辆列表、消息等受众的令牌要用主 App 的登录位换，靠保存的 Cookie 证明已登录。
+                headers = {"idaas-data": ("model_name=Pixel 6;device_model=;device_id=" + self.device_id
+                                          + ";app_version=" + config.APP_VERSION + ";client_id=" + config.APP_CLIENT_ID
+                                          + ";sdk_version=" + config.SDK_VERSION
+                                          + ";timestamp=" + str(int(self.clock() * 1000)))}
+            return self.client.request(path, data=data, headers=headers)
+
+        if retry:
+            status, response_headers, body = self._send(step + "请求", send, stage)
+        else:
+            try:
+                status, response_headers, body = send()
+            except http.NetworkError as error:
+                raise LixError("upstream", "%s请求没有完成：%s。没有自动重发；稍后重新运行是安全的。" % (
+                    step, REASONS.get(error.reason, REASONS["connection"])),
+                    stage=stage, reason=error.reason, retryable=True) from None
         try:
             payload = json.loads(body)
         except (ValueError, TypeError):
@@ -283,53 +328,61 @@ class Account:
         if status == 429:
             wait = login.retry_after(response_headers, self.clock())
             raise LixError("rate_limited", "授权请求被限流，请按服务端给的等待时间再试。" if wait is not None
-                           else "授权请求被限流，且服务端没有给出等待时间；已停止。", retry_after=wait)
+                           else "授权请求被限流，且服务端没有给出等待时间；已停止。", retry_after=wait, stage=stage)
         if any(result.get(key) for key in ("require", "requires")):
             raise _login_required("官方要求额外验证，需要重新登录。")
         if result.get("error") in ("invalid_grant", "login_required", "invalid_token") or status == 401:
             raise _login_required("官方授权已失效，需要重新登录。")
         if status >= 500:
-            raise LixError("upstream", step + "结果未知，未自动重发。")
+            raise LixError("upstream", step + "结果未知，未自动重发。", stage=stage)
         if not 200 <= status < 400 or result.get("error"):
-            raise LixError("upstream", step + "被拒绝，未自动重复申请。")
+            raise LixError("upstream", step + "被拒绝，未自动重复申请。", stage=stage)
         return result
 
     # ---- 读接口 ----
 
-    def get(self, path, query, audience, scope, *, session_header=False):
-        """带签名读一个业务接口，返回解析后的 JSON 对象。"""
+    def get(self, path, query, audience, scope, *, session_header=False, stage="read", subject="接口", page=None):
+        """带签名读一个业务接口，返回解析后的 JSON 对象。
+
+        出错时用 stage（给程序看的标识）、subject 和 page（给人看的：哪一步、第几页，页号从 1 数）说明是哪一次读取出了问题。
+        """
         token = self.token(audience, scope)
-        now = self.clock()
-        # 随机数用带连字符的 UUID，与联网实测过的请求一致。
-        headers = self.identity.headers("GET", b"", timestamp_ms=int(now * 1000), nonce=str(uuid.uuid4()))
-        headers["Authorization"] = "Bearer " + token
-        if session_header:
-            headers["X-CHJ-Token"] = self.access_token()
         url = config.API_ORIGIN + path + ("?" + urllib.parse.urlencode(query) if query else "")
-        try:
-            status, response_headers, raw = self.transport("GET", url, headers, b"")
-        except http.NetworkError:
-            raise LixError("upstream", "读取时网络请求未完成，结果未知；未自动重试。") from None
+        details = {"page": page} if page is not None else {}
+
+        def send():
+            now = self.clock()
+            # 随机数用带连字符的 UUID，与联网实测过的请求一致。
+            headers = self.identity.headers("GET", b"", timestamp_ms=int(now * 1000), nonce=str(uuid.uuid4()))
+            headers["Authorization"] = "Bearer " + token
+            if session_header:
+                headers["X-CHJ-Token"] = self.access_token()
+            return self.transport("GET", url, headers, b"")
+
+        def refuse(status, message, **extra):
+            raise LixError(status, message, stage=stage, **details, **extra)
+
+        status, response_headers, raw = self._send(subject, send, stage, **details)
         if status == 429:
-            wait = login.retry_after(response_headers, now)
-            raise LixError("rate_limited", "读取请求被限流，请按服务端给的等待时间再试。" if wait is not None
-                           else "读取请求被限流，且服务端没有给出等待时间；已停止。", retry_after=wait)
+            wait = login.retry_after(response_headers, self.clock())
+            refuse("rate_limited", "读取请求被限流，请按服务端给的等待时间再试。" if wait is not None
+                   else "读取请求被限流，且服务端没有给出等待时间；已停止。", retry_after=wait)
         if status in (401, 403):
-            raise LixError("upstream", "服务端拒绝了这次读取（HTTP %d）。刚换到的令牌被拒，多半是登录已失效；反复出现时请重新登录。" % status,
-                           http_status=status)
+            refuse("upstream", "服务端拒绝了这次读取（HTTP %d）。刚换到的令牌被拒，多半是登录已失效；反复出现时请重新登录。" % status,
+                   http_status=status)
         if status != 200:
-            raise LixError("upstream", "读取失败：服务端返回 HTTP %d；未自动重试。" % status, http_status=status)
+            refuse("upstream", "读取失败：服务端返回 HTTP %d；未自动重试。" % status, http_status=status)
         try:
             data = json.loads(raw)
         except ValueError:
             data = None
         if not isinstance(data, dict):
-            raise LixError("upstream", "接口返回的内容无法识别；未自动重试。")
+            refuse("upstream", "接口返回的内容无法识别；未自动重试。")
         code = data.get("code")
         number = code if isinstance(code, int) and not isinstance(code, bool) else None
         if data.get("success") is False or code not in (None, 0, "0", "success"):
-            raise LixError("upstream", "接口报告这次读取没有成功。" if number is None
-                           else "接口返回了业务码 %d，这次读取没有成功。" % number, code=number)
+            refuse("upstream", "接口报告这次读取没有成功。" if number is None
+                   else "接口返回了业务码 %d，这次读取没有成功。" % number, code=number)
         return data
 
     # ---- 车辆缓存 ----

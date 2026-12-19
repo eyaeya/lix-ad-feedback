@@ -10,8 +10,10 @@
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 import re
 import secrets
+import sys
 import threading
 import time
 import urllib.parse
@@ -24,6 +26,7 @@ from .errors import EXIT_OK, EXIT_UPSTREAM, LixError
 HOST = "127.0.0.1"
 COOKIE = "lix_login"
 LOGIN_TIMEOUT = 600                 # 秒。这么久还没在浏览器里完成就退出
+OPEN_GRACE = 20                     # 秒。打开器说打开了，这么久页面还没有被加载，就当作这台机器上看不到浏览器
 BODY_LIMIT = 64 * 1024              # 页面请求的请求体上限
 DISCARD_LIMIT = 1024 * 1024         # 超限的请求体先读掉这么多再回应，免得浏览器只看到连接被重置
 PROOF_LIMIT = 16 * 1024             # 人机验证证明的长度上限（字符）
@@ -40,7 +43,7 @@ ALREADY_NOTE = "这台机器上已经保存着登录，所以没有重新登录�
 # 端口被占用时用它拼提示；人机验证只在默认端口上验证过，所以要说清楚。
 OTHER_PORT_NOTE = "端口 %d 被别的程序占用，这次登录页换了别的端口。如果人机验证加载失败，请先退出占用 %d 的程序，再重新运行 lix login。"
 TIMEOUT_MESSAGE = "登录页在 %d 分钟内没有完成登录，已经关闭。需要登录时请重新运行 lix login。" % (LOGIN_TIMEOUT // 60)
-BROWSER_MESSAGE = ("这台机器上打不开浏览器，没法在这里完成登录。请在你自己的电脑上运行 lix login，"
+BROWSER_MESSAGE = ("这台机器上看不到浏览器窗口，没法在这里完成登录。请在你自己的电脑上运行 lix login，"
                    "登录成功后在页面上点“复制”，把复制到的文本交给这里的 AI 助手运行 lix import；"
                    "实在没有别的电脑时，也可以改用对话式登录（lix login --phone）。")
 
@@ -49,15 +52,34 @@ CODE = re.compile(r"\d{6}")
 TERMINAL = ("complete", "stopped")
 
 
-def login(home, transport, *, clock=time.time, port=config.PAGE_PORT, open_browser=None, timeout=LOGIN_TIMEOUT):
+def display_available(platform=None, environment=None):
+    """这台机器上有没有给人看的浏览器窗口可开。
+
+    macOS 和 Windows 默认有。类 Unix（Linux 等）看有没有图形会话：DISPLAY 或 WAYLAND_DISPLAY 任一非空。
+    云主机、容器、远程登录的机器没有图形会话，系统自带的打开器启动了也打不开页面，所以不等到那一步。
+    """
+    name = sys.platform if platform is None else platform
+    if name == "darwin" or name[:3] == "win":
+        return True
+    env = os.environ if environment is None else environment
+    return any(env.get(key) for key in ("DISPLAY", "WAYLAND_DISPLAY"))
+
+
+def _no_browser():
+    return {"ok": False, "status": "browser_unavailable", "message": BROWSER_MESSAGE, "next": "lix import"}, EXIT_UPSTREAM
+
+
+def login(home, transport, *, clock=time.time, port=config.PAGE_PORT, open_browser=None, timeout=LOGIN_TIMEOUT,
+          open_grace=OPEN_GRACE, platform=None, environment=None):
     """打开本机登录页，等用户完成登录。返回 (给标准输出的 JSON, 退出码)。
 
-    已经登录时不重新登录；打不开浏览器时不空等；超过 timeout 秒没完成就关闭页面。
+    已经登录时不重新登录；看不到浏览器时不空等；超过 timeout 秒没完成就关闭页面。
     """
     existing = already_logged_in(home, transport, clock=clock)
     if existing is not None:
         return existing, EXIT_OK
-
+    if not display_available(platform, environment):
+        return _no_browser()                # 没有图形会话：不占端口，也不去启动打不开页面的打开器
     flow = _Flow(home, transport, clock)
     try:
         server, note = _Server(flow, port), None
@@ -69,9 +91,13 @@ def login(home, transport, *, clock=time.time, port=config.PAGE_PORT, open_brows
             url = "http://%s:%d/%s" % (HOST, server.server_address[1], flow.token)
             if not _open(open_browser, url):
                 # 指向“本机登录 → 页面上复制 → 这里导入”。对话式登录只是备选，不放进 next：Agent 往往照着 next 直接执行。
-                return {"ok": False, "status": "browser_unavailable", "message": BROWSER_MESSAGE,
-                        "next": "lix import"}, EXIT_UPSTREAM
-            if not flow.done.wait(timeout):
+                return _no_browser()
+            deadline = time.monotonic() + timeout
+            # 打开器说打开了还不够：系统自带的打开器（Linux 上的 xdg-open）只要启动就算成功，页面有没有真的打开它不管。
+            # 页面被加载过才算数；之后一直等到用户完成，或到了整体时限。
+            if not flow.viewed.wait(min(open_grace, timeout)):
+                return _no_browser()
+            if not flow.done.wait(max(deadline - time.monotonic(), 0)):
                 return {"ok": False, "status": "timeout", "message": TIMEOUT_MESSAGE, "next": "lix login"}, EXIT_UPSTREAM
         finally:
             server.shutdown()
@@ -106,6 +132,7 @@ class _Flow:
         self.token, self.cookie = secrets.token_urlsafe(24), secrets.token_urlsafe(32)
         self.lock = threading.Lock()
         self.done = threading.Event()
+        self.viewed = threading.Event()      # 浏览器确实加载了页面
         self.view = {"status": "idle"}
         self.outcome = None
         self.login = self.account = None
@@ -229,6 +256,7 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _page(self):
         cookie = "%s=%s; Path=/; Max-Age=%d; HttpOnly; SameSite=Strict" % (COOKIE, self.server.flow.cookie, LOGIN_TIMEOUT)
+        self.server.flow.viewed.set()        # 只有带着正确 Host、走对路径的请求才会走到这里
         self._send(200, "text/html; charset=utf-8", PAGE.encode("utf-8"), [("Set-Cookie", cookie)])
 
     def _api(self, action, data):

@@ -6,6 +6,8 @@
 
 import http.client
 import re
+import socket
+import ssl
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -25,7 +27,31 @@ class Blocked(Exception):
 
 
 class NetworkError(Exception):
-    """请求没有完成，结果未知。不带上游细节。"""
+    """请求没有完成，结果未知。
+
+    reason 是自己归的类别，用来告诉用户是超时、被断开还是连不上：timeout、reset、tls、response、connection。
+    不带上游细节：原始异常的文字可能带着主机名和内部信息，不往外传。
+    """
+
+    def __init__(self, reason="connection"):
+        super().__init__(reason)
+        self.reason = reason
+
+
+def _kind(error):
+    """把一次没有完成的请求归到 NetworkError 的几类里。urllib 在建立连接阶段出的错包在 URLError 里。"""
+    cause = getattr(error, "reason", error)
+    if isinstance(cause, str):
+        return "connection"
+    if isinstance(cause, (TimeoutError, socket.timeout)):
+        return "timeout"
+    if isinstance(cause, (ConnectionResetError, http.client.RemoteDisconnected)):
+        return "reset"
+    if isinstance(cause, ssl.SSLError):
+        return "tls"
+    if isinstance(cause, http.client.HTTPException):
+        return "response"
+    return "connection"
 
 
 _NONE = frozenset()
@@ -89,5 +115,5 @@ class RealTransport:
                 return Response(response.status, list(response.headers.items()), response.read())
         except urllib.error.HTTPError as error:
             return Response(error.code, list(error.headers.items()), error.read())
-        except (urllib.error.URLError, OSError, http.client.HTTPException, ValueError):
-            raise NetworkError() from None
+        except (urllib.error.URLError, OSError, http.client.HTTPException, ValueError) as error:
+            raise NetworkError(_kind(error)) from None

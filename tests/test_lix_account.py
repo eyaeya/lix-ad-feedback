@@ -159,7 +159,6 @@ class TokenExchangeTest(AccountCase):
             (reply({"error": "login_required"}), "login_required", EXIT_LOGIN_REQUIRED, None),
             (reply({"detail": "private-detail"}, status=401), "login_required", EXIT_LOGIN_REQUIRED, None),
             (reply(status=500), "upstream", EXIT_UPSTREAM, None),
-            (http.NetworkError(), "upstream", EXIT_UPSTREAM, None),
             (reply({"detail": "private-detail"}, status=403), "upstream", EXIT_UPSTREAM, None),
             (reply({"detail": "private-detail"}), "upstream", EXIT_UPSTREAM, None),
             (reply({"access_token": ""}), "upstream", EXIT_UPSTREAM, None),
@@ -248,6 +247,9 @@ class MainTokenTest(AccountCase):
                 self.assertIn(caught.exception.status, ("upstream", "rate_limited"))
                 self.assertNotIn("revoked", self.stored())
                 self.assertEqual(self.stored()["main"]["refresh_token"], REFRESH_TOKEN)
+                if isinstance(outcome, http.NetworkError):
+                    # 续期会改令牌，结果不明时不在这里重发；报错里说清楚是哪一步，以及稍后重新运行是安全的。
+                    self.assertEqual(caught.exception.payload, {"stage": "auth.renew", "reason": "connection", "retryable": True})
                 # 下一次运行再用保存的刷新令牌试一次。
                 transport = Replies([reply({"access_token": "fake-new-main", "refresh_token": "fake-new-refresh", "expires_in": 3600})])
                 self.assertEqual(self.load(transport).access_token(), "fake-new-main")
@@ -291,12 +293,11 @@ class SignedGetTest(AccountCase):
         self.assertEqual(transport.calls[1][2]["X-CHJ-Token"], MAIN_TOKEN)
         self.assertEqual(transport.calls[1][2]["Authorization"], "Bearer fake-charge-token")
 
-    def test_get_failures_are_reported_without_retry_or_upstream_text(self):
+    def test_get_refusals_are_reported_without_retry_or_upstream_text(self):
         cases = [(reply(status=429, headers={"Retry-After": "7"}, payload={"private": 1}), "rate_limited", 7),
                  (reply(status=401, payload={"private": 1}), "upstream", None),
                  (reply(status=403, payload={"private": 1}), "upstream", None),
                  (reply(status=500), "upstream", None),
-                 (http.NetworkError(), "upstream", None),
                  (reply(payload=b"<html>private</html>"), "upstream", None),
                  (reply({"success": False, "code": 160101, "msg": "private"}), "upstream", None),
                  (reply({"success": True, "code": 240118, "data": None}), "upstream", None),
@@ -324,6 +325,73 @@ class SignedGetTest(AccountCase):
         account = self.load(Replies())
         account.remember_vehicles([{"vin": FAKE_VIN, "plate": "假A00000", "nickname": "假车"}])
         self.assertEqual(self.stored()["vehicles"], {"items": [{"vin": FAKE_VIN, "plate": "假A00000", "nickname": "假车"}], "updated_at": NOW})
+
+
+class RetryTest(AccountCase):
+    """只读请求遇到网络没完成时的有限重试。
+
+    云主机上偶发的超时和断开很常见，一次就放弃会让一次查询半途而废。读接口和换票不改任何东西，重发是安全的；
+    官方的拒绝和限流照旧不重发，登录各步、申请签名身份、续期主令牌也不在这里。
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.store()
+        self.pauses = []
+
+    def account_with(self, *outcomes):
+        transport = Replies([reply({"access_token": "fake-audience-token"})] + list(outcomes))
+        account = self.load(transport)
+        account.pause = self.pauses.append              # 不真的等待，只记下本来要等多久
+        return account, transport
+
+    def read(self, account, **options):
+        return account.get("/mms-api/v1-0/message", {}, config.MESSAGE_AUDIENCE, config.MESSAGE_SCOPE, **options)
+
+    def test_a_read_the_network_dropped_is_sent_again_after_short_waits(self):
+        account, transport = self.account_with(http.NetworkError("reset"), http.NetworkError("timeout"), reply({"code": 0}))
+        self.assertEqual(self.read(account, stage="feedback.page", subject="通知列表第 3 页", page=3), {"code": 0})
+        self.assertEqual(len(transport.calls), 1 + 3)   # 换票一次；读取发了三次
+        self.assertEqual(self.pauses, list(session.RETRY_DELAYS))
+
+    def test_when_the_retries_run_out_the_error_names_what_failed_and_says_it_is_safe_to_try_later(self):
+        account, transport = self.account_with(*([http.NetworkError("timeout")] * 3))
+        with self.assertRaises(LixError) as caught:
+            self.read(account, stage="feedback.page", subject="通知列表第 3 页", page=3)
+        error = caught.exception
+        self.assertEqual((error.status, error.exit_code), ("upstream", EXIT_UPSTREAM))
+        self.assertEqual(error.payload, {"stage": "feedback.page", "page": 3, "reason": "timeout", "retryable": True})
+        self.assertEqual(error.message, "通知列表第 3 页没有完成：连接超时。已自动重试 2 次，仍未成功；稍后重新运行是安全的。")
+        self.assertEqual(len(transport.calls), 1 + 3)
+
+    def test_an_exchange_the_network_dropped_is_sent_again_too(self):
+        transport = Replies([http.NetworkError("reset"), EXCHANGE_REPLY, reply({})])
+        account = self.load(transport)
+        account.pause = self.pauses.append
+        self.assertEqual(account.token(config.MESSAGE_AUDIENCE, config.MESSAGE_SCOPE), "fake-audience-token")
+        self.assertEqual((len(transport.calls), self.pauses), (2, [session.RETRY_DELAYS[0]]))
+
+    def test_when_the_exchange_never_completes_the_error_names_it(self):
+        transport = Replies([http.NetworkError("tls")] * 3)   # 换票一次都没完成
+        account = self.load(transport)
+        account.pause = self.pauses.append
+        with self.assertRaises(LixError) as caught:
+            account.token(config.MESSAGE_AUDIENCE, config.MESSAGE_SCOPE)
+        error = caught.exception
+        self.assertEqual((error.status, len(transport.calls)), ("upstream", 3))
+        self.assertEqual(error.payload, {"stage": "auth.token", "reason": "tls", "retryable": True})
+        self.assertEqual(error.message, "换票请求没有完成：安全连接没有建立起来。已自动重试 2 次，仍未成功；稍后重新运行是安全的。")
+
+    def test_retries_are_capped_for_the_whole_run(self):
+        dropped, fine = http.NetworkError("reset"), reply({"code": 0})
+        account, transport = self.account_with(dropped, dropped, fine, dropped, dropped, fine, dropped)
+        self.read(account)
+        self.read(account)
+        with self.assertRaises(LixError) as caught:     # 这次运行里已经重发了四次，第五个请求不再重发，直接报告
+            self.read(account)
+        self.assertEqual((len(transport.calls), self.pauses), (1 + 3 + 3 + 1, list(session.RETRY_DELAYS) * 2))
+        self.assertEqual(caught.exception.payload, {"stage": "read", "reason": "reset", "retryable": True})
+        self.assertEqual(caught.exception.message, "接口没有完成：连接被断开。这次运行里的自动重试次数已经用完，没有再试；稍后重新运行是安全的。")
 
 
 class SaveAndLogoutTest(AccountCase):

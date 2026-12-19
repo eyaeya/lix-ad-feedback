@@ -1,6 +1,9 @@
 """传输层：只放行白名单里的接口，不跟随重定向，网络错误不带上游细节。"""
 
+import socket
+import ssl
 import unittest
+from http.client import BadStatusLine, IncompleteRead, RemoteDisconnected
 from unittest import mock
 import urllib.error
 
@@ -127,6 +130,30 @@ class RealTransportTest(unittest.TestCase):
                 with patch, self.assertRaises(http.NetworkError) as caught:
                     transport("GET", "https://id.lixiang.com/api/session", {}, b"")
                 self.assertNotIn("private-upstream-detail", str(caught.exception))
+
+    def test_network_failures_are_sorted_into_kinds_without_upstream_details(self):
+        # 排错时要能分清是超时、被断开还是连不上；类别名是自己起的，原始异常的文字不带出来。
+        detail = "private-upstream-detail"
+        cases = [(TimeoutError(detail), "timeout"),
+                 (socket.timeout(detail), "timeout"),
+                 (urllib.error.URLError(TimeoutError(detail)), "timeout"),
+                 (ConnectionResetError(detail), "reset"),
+                 (RemoteDisconnected(detail), "reset"),
+                 (ssl.SSLError(detail), "tls"),
+                 (IncompleteRead(b"private"), "response"),
+                 (BadStatusLine("private"), "response"),
+                 (ConnectionRefusedError(detail), "connection"),
+                 (socket.gaierror(detail), "connection"),
+                 (urllib.error.URLError(socket.gaierror(detail)), "connection"),
+                 (urllib.error.URLError(detail), "connection")]
+        for failure, kind in cases:
+            with self.subTest(failure=type(failure).__name__, wrapped=isinstance(failure, urllib.error.URLError)):
+                transport, _, _, patch = self.transport(failure)
+                with patch, self.assertRaises(http.NetworkError) as caught:
+                    transport("GET", "https://id.lixiang.com/api/session", {}, b"")
+                error = caught.exception
+                self.assertEqual(error.reason, kind)
+                self.assertNotIn("private", str(error) + repr(error))
 
     def test_never_opens_a_socket_for_refused_requests(self):
         transport, opener, _, patch = self.transport(AssertionError("不应联网"))

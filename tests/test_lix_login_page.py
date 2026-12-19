@@ -383,8 +383,9 @@ class PageScriptTest(unittest.TestCase):
 
 
 class LifecycleTest(PageCase):
-    def test_login_times_out_when_nobody_completes_it(self):
-        launch = self.launch(timeout=0.3)
+    def test_login_times_out_when_the_page_is_open_but_nobody_completes_it(self):
+        launch = self.launch(timeout=0.3, open_grace=0.2)
+        Browser().call(launch.url)            # 页面确实打开了，只是没有人去完成登录
         started = time.monotonic()
         payload, code = self.finish(launch)
         self.assertEqual((payload["ok"], payload["status"], payload["next"], code), (False, "timeout", "lix login", EXIT_UPSTREAM))
@@ -394,6 +395,49 @@ class LifecycleTest(PageCase):
         with socket.socket() as probe:
             probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             probe.bind(("127.0.0.1", urlsplit(launch.url).port))
+
+    def test_opener_that_reports_success_without_loading_the_page_does_not_keep_the_login_waiting(self):
+        # Linux 上的 xdg-open 这类打开器：命令启动了就算成功，页面有没有真的打开它不管。
+        # 没有图形桌面的云主机上就是这样，不能让命令白等到十分钟。
+        launch = self.launch(open_browser=lambda url: True, open_grace=0.3)
+        payload, code = self.finish(launch)
+        self.assertEqual((payload["ok"], payload["status"], payload["next"], code),
+                         (False, "browser_unavailable", "lix import", EXIT_UPSTREAM))
+        self.assertIsNone(self.home.load_json(SESSION_FILE))
+        with socket.socket() as probe:
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            probe.bind(("127.0.0.1", urlsplit(launch.url).port))
+
+    def test_once_the_page_is_loaded_the_login_keeps_waiting_for_the_user(self):
+        launch = self.launch(open_grace=0.2, timeout=0.9)
+        Browser().call(launch.url)
+        time.sleep(0.6)                       # 已经过了宽限，命令仍在等：页面开着，就是在等人操作
+        self.assertTrue(launch.thread.is_alive())
+        self.assertEqual(self.finish(launch)[0]["status"], "timeout")
+
+    def test_machine_without_a_display_is_told_at_once_without_starting_the_page(self):
+        # 没有图形会话的机器：不占端口、不启动打开器、不等。
+        for platform, environment in (("linux", {}), ("linux", {"TERM": "xterm", "DISPLAY": ""}), ("freebsd13", {})):
+            with self.subTest(platform=platform, environment=environment):
+                transport, opened = Replies(), []
+                payload, code = login_page.login(self.home, transport, clock=lambda: NOW, port=0,
+                                                 open_browser=lambda url: opened.append(url) or True,
+                                                 platform=platform, environment=environment)
+                self.assertEqual((payload["ok"], payload["status"], payload["next"], code),
+                                 (False, "browser_unavailable", "lix import", EXIT_UPSTREAM))
+                self.assertEqual((opened, transport.calls), ([], []))
+                self.assertIsNone(self.home.load_json(SESSION_FILE))
+
+    def test_which_machines_count_as_having_a_display(self):
+        yes = [("darwin", {}), ("win32", {}), ("linux", {"DISPLAY": ":0"}), ("linux", {"WAYLAND_DISPLAY": "wayland-0"}),
+               ("linux", {"DISPLAY": "", "WAYLAND_DISPLAY": "wayland-0"}), ("cygwin", {"DISPLAY": ":1"})]
+        no = [("linux", {}), ("linux", {"DISPLAY": ""}), ("linux", {"DISPLAY": "", "WAYLAND_DISPLAY": ""}), ("freebsd13", {"TERM": "xterm"})]
+        for platform, environment in yes:
+            with self.subTest(platform=platform, environment=environment):
+                self.assertTrue(login_page.display_available(platform, environment))
+        for platform, environment in no:
+            with self.subTest(platform=platform, environment=environment):
+                self.assertFalse(login_page.display_available(platform, environment))
 
     def test_machine_without_a_browser_is_told_at_once(self):
         def no_display(url):
