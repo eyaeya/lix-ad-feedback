@@ -114,6 +114,13 @@ class RealTransport:
             with opener.open(request, timeout=self.timeout) as response:
                 return Response(response.status, list(response.headers.items()), response.read())
         except urllib.error.HTTPError as error:
-            return Response(error.code, list(error.headers.items()), error.read())
+            try:
+                pairs = list(error.headers.items()) if error.headers else []
+                return Response(error.code, pairs, error.read())
+            except (urllib.error.URLError, OSError, http.client.HTTPException, ValueError) as read_error:
+                raise NetworkError(_kind(read_error)) from None
+            finally:
+                if getattr(error, "fp", None) is not None:
+                    error.close()
         except (urllib.error.URLError, OSError, http.client.HTTPException, ValueError) as error:
             raise NetworkError(_kind(error)) from None

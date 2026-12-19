@@ -84,7 +84,12 @@ def login(home, transport, *, clock=time.time, port=config.PAGE_PORT, open_brows
     try:
         server, note = _Server(flow, port), None
     except OSError:
-        server, note = _Server(flow, 0), OTHER_PORT_NOTE % (port, port)
+        if port == 0:
+            raise LixError("upstream", "无法在本机启动登录页服务；请检查本机网络或端口限制。") from None
+        try:
+            server, note = _Server(flow, 0), OTHER_PORT_NOTE % (port, port)
+        except OSError:
+            raise LixError("upstream", "无法在本机启动登录页服务；请检查本机网络或端口限制。") from None
     with server:
         threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True).start()
         try:

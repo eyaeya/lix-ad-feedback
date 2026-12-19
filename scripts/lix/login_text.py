@@ -6,6 +6,7 @@
 两次命令之间的进度保存在数据目录的 pending-login.json 里，十分钟内有效；登录完成、失败或过期时删除。
 """
 
+import math
 import re
 import time
 
@@ -92,8 +93,10 @@ def pending_status(home, *, clock=time.time):
 
 
 def _seconds_left(stored, now):
-    created = stored.get("created_at") if isinstance(stored, dict) else None
-    if stored.get("version") != PENDING_VERSION or type(created) not in (int, float):
+    if not isinstance(stored, dict):
+        return None
+    created = stored.get("created_at")
+    if stored.get("version") != PENDING_VERSION or type(created) not in (int, float) or not math.isfinite(created):
         return None
     return PENDING_LIFETIME - (now - created)
 

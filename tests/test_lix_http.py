@@ -155,6 +155,17 @@ class RealTransportTest(unittest.TestCase):
                 self.assertEqual(error.reason, kind)
                 self.assertNotIn("private", str(error) + repr(error))
 
+    def test_http_error_whose_body_read_drops_becomes_network_error(self):
+        class BrokenError(urllib.error.HTTPError):
+            def read(self, *args, **kwargs):
+                raise IncompleteRead(b"partial")
+
+        failure = BrokenError("https://id.lixiang.com/api/session", 502, "Bad Gateway", _Headers([("X-A", "1")]), None)
+        transport, _, _, patch = self.transport(failure)
+        with patch, self.assertRaises(http.NetworkError) as caught:
+            transport("GET", "https://id.lixiang.com/api/session", {}, b"")
+        self.assertEqual(caught.exception.reason, "response")
+
     def test_never_opens_a_socket_for_refused_requests(self):
         transport, opener, _, patch = self.transport(AssertionError("不应联网"))
         with patch, self.assertRaises(http.Blocked):

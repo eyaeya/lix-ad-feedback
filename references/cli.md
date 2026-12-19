@@ -20,7 +20,7 @@ python3 <skill 目录>/scripts/lix.py <命令> [参数]
 
 - 只依赖 Python 标准库，3.9 及以上。Windows 上 `python3` 可能不存在，改用 `py -3` 或 `python`。
 - 输出一律是 UTF-8。Windows 控制台里看到乱码时先执行 `chcp 65001`。
-- 每条命令在标准输出打印一个 JSON 对象。例外：`export` 打印一段文本；`feedback --format markdown` 打印 Markdown 表格；`--help` 打印帮助文字（退出码 0）。
+- 每条命令在标准输出打印一个 JSON 对象。例外：`export` 打印一段文本；`feedback --format text` 打印纯文本逐条列表；`feedback --format markdown` 打印 Markdown 表格；`--help` 打印帮助文字（退出码 0）。
 - 出错时同样是 JSON：`{"ok": false, "status": "<类别>", "message": "<说明>", …}`。`message` 可以直接转给用户。
 
 所有子命令都接受下面两个参数，写在子命令**后面**（`lix status --verbose`）：
@@ -38,7 +38,7 @@ python3 <skill 目录>/scripts/lix.py <命令> [参数]
 | 2 | `usage` | 参数不对；导入的文本不是 lix 导出的、不完整或被改动；这里已有登录（未加 `--replace`） |
 | 2 | `code_rejected` | 对话式登录：验证码不对 |
 | 3 | `login_required` | 没有登录，或保存的登录已经不可用。`message` 说明是哪一种（没登录、已失效、签名身份过期……） |
-| 4 | `vehicle_required` | 账号下不止一辆车，需要先确认查哪一辆；或指定的车没找到。带 `vehicles` 清单 |
+| 4 | `vehicle_required` | 显式指定的车牌/昵称没找到，或昵称对应不止一辆车。带 `vehicles` 清单和 `next` |
 | 5 | `rate_limited` | 被官方限流。带 `retry_after`（秒；官方没给时没有这个字段） |
 | 6 | `upstream` | 官方接口拒绝、返回异常，或本机数据目录读写不了。读取接口出错时可能带 `http_status` 或 `code`。**网络没完成**也是这一类，带 `stage`、`reason` 和 `"retryable": true`，见下面“网络没完成时” |
 | 6 | `browser_unavailable` | 这台机器上看不到浏览器窗口，`lix login` 没法在这里完成。`next` 是 `lix import` |
@@ -158,14 +158,15 @@ python3 <skill 目录>/scripts/lix.py <命令> [参数]
 
 ```json
 {"ok": true, "count": 2, "vehicles": [
-  {"index": 1, "plate": "浙A12345", "nickname": "豆豆", "vin": "…"},
-  {"index": 2, "plate": "未登记", "nickname": "", "vin": "…"}
+  {"index": 1, "plate": "浙A12345", "nickname": "豆豆", "vin": "…", "key_role": "primary"},
+  {"index": 2, "plate": "未登记", "nickname": "", "vin": "…", "key_role": "shared"}
 ]}
 ```
 
-- 只列名下的车和家人共享的车；意向单、还在邀请中的不算。
+- 只列名下（`owned`）和家人共享（`authorized`）且已交付/已激活的车；意向单、转让中、还在邀请中的不算。
+- `key_role` 表示钥匙角色：`primary`（主钥匙）、`shared`（共享/家庭钥匙）、`unknown`（接口未提供可靠角色字段，例如退回到车牌接口时；此时另附 `note` 说明）。
 - 车辆列表缓存一天，`--refresh` 不用缓存。
-- 先读“车牌”接口；它不可用时退到“车辆列表”接口，后者没有车牌，显示“未登记”。两个接口都取不到时是 `upstream`。
+- 先读“车辆列表”接口（同时返回车牌、昵称、VIN 与主钥匙/共享角色）；它不可用时退到“车牌”接口（不含可靠钥匙角色字段）。两个接口都取不到时是 `upstream`。
 
 ## lix feedback
 
@@ -175,10 +176,10 @@ python3 <skill 目录>/scripts/lix.py <命令> [参数]
 | `--date 2027-01-15` | 这一天 00:00 到次日 00:00。也接受 `2027年1月15日`、`2027/01/15` |
 | `--from "2027-01-15 22:00"` | 从这一刻到现在。只写日期就是当天 0 点 |
 | `--to "2027-01-16 02:00"` | 到这一刻为止。必须和 `--from` 一起用，不能单独给 |
-| `--plate` / `--vin` / `--nickname` | 指定哪辆车，三者互斥。车牌不分大小写，忽略空格和 `·`、`-`；昵称要和 App 里的完全一样；给了 `--vin` 就不去取车辆列表 |
+| `--plate` / `--vin` / `--nickname` | 显式指定要标注哪辆车的车架号，三者互斥。车牌不分大小写，忽略空格和 `·`、`-`；昵称要和 App 里的完全一样；给了 `--vin` 会先校验格式且不去取车辆列表 |
 | `--no-merge` | 不把跨午夜的同一趟行程带出来，严格按时间范围取 |
 | `--oldest-first` | 最早的排在前面。默认最新在前 |
-| `--format markdown` | 输出 Markdown 表格，给人看。出错时仍然是 JSON |
+| `--format` | `json`（默认）、`text`（纯文本逐条列出，无表格）、`markdown`（Markdown 表格，仅在需要表格时使用）。出错时仍然是 JSON |
 
 `--date` 不能和 `--from` / `--to` 同时给。时间一律按北京时间。
 
@@ -190,12 +191,14 @@ python3 <skill 目录>/scripts/lix.py <命令> [参数]
   "range": {"from": "2026-12-18 00:00", "to": "2026-12-19 10:30", "kind": "today", "merged": true},
   "complete": true,
   "count": 3,
-  "vehicle": {"vin": "…", "plate": "浙A12345", "nickname": "豆豆"},
+  "vehicle": {"vin": "…", "plate": "浙A12345", "nickname": "豆豆", "key_role": "primary"},
+  "vehicle_annotation": {"source": "default_primary", "from_notification": false},
   "records": [
     {"vin": "…", "time": "2026-12-19 08:30", "content": "反馈正文"},
     {"vin": "…", "time": "2026-12-19 00:12", "content": "反馈正文"},
     {"vin": "…", "time": "2026-12-18 23:40", "content": "反馈正文"}
-  ]
+  ],
+  "note": "官方通知本身不带车辆信息；本次结果中的车架号按账号下的车辆默认标注，并非从通知中解析。"
 }
 ```
 
@@ -206,38 +209,42 @@ python3 <skill 目录>/scripts/lix.py <命令> [参数]
 | `range` | 用户要的时间范围。`kind` 是 `today`、`date` 或 `range`；`merged` 表示会把跨午夜的记录带出来（用 `--from`/`--to` 或 `--no-merge` 时为 `false`） |
 | `records[].time` | 反馈时间，北京时间，到分钟。年份取自这条通知的发出时间 |
 | `records[].content` | 反馈正文，原样。里面可能有换行 |
-| `vehicle` | 确定的车辆；没能确定时为 `null`，此时每条的 `vin` 也是 `null`。用 `--vin` 指定时 `plate`、`nickname` 为空字符串 |
+| `vehicle` | 本次查询标注的车辆（含 `key_role`）；未能确定时为 `null`，此时每条的 `vin` 也是 `null`。用 `--vin` 指定时 `plate`、`nickname` 为空字符串、`key_role` 为 `unknown` |
+| `vehicle_annotation` | 说明 `vehicle` 与 `records[].vin` 的来源：`source` 为 `explicit`（显式指定）、`default_primary`（唯一主钥匙车自动标注）、`default_single`（账号仅有一辆非主钥匙或角色未知车辆）、`unresolved`（未能自动确定）或 `none`（无记录或无车辆）；`from_notification` 恒为 `false`，表明通知本身不含车辆标识。未能确定或缺少角色字段时另带 `reason` |
+| `vehicle_choice` | 多车且未能自动确定默认标注车辆时出现（此时退出码仍为 0，且 `records` 已照常返回，`vin` 为 `null`）。含 `status`（`vehicle_required`）、`reason`（`multiple_primary_vehicles` / `no_primary_vehicle` / `role_unavailable`）、`message`、`vehicles` 清单和 `next` 后续命令 |
 | `complete` | `false` 表示通知取到了页数上限（40 页）还没取全，结果可能不全 |
-| `note` | 需要告诉用户的补充说明（结果可能不全；车辆列表没取到；账号下没有车辆）。可能不止一句 |
+| `note` | 需要告诉用户的补充说明（通知不含车辆信息及标注来源、结果可能不全、退回接口无角色字段、车辆列表没取到、账号下没有车辆等）。可能不止一句 |
 
 **规则**
 
 - 只认“通知”里类型为 200 的消息，标题形如 `您1月15日9点30分的AD反馈成功`。
-- 相邻两条反馈间隔不超过两小时算同一趟行程。查今天时向前带，查某一天时前后都带，`--from`/`--to` 不带。
+- 相邻两条反馈间隔不超过两小时算同一趟行程：从时间窗内的反馈出发逐条递推关联（例如 0 点后的反馈关联到 0 点前两小时内的反馈，再以这条 0 点前反馈继续往前关联两小时内的反馈，直到再往前两小时没有记录为止；若窗口内没有反馈，不会单独带出 0 点前的记录）。查今天时向前关联，查某一天时前后都关联，`--from`/`--to` 不关联。
 - 顺序照通知列表（最新在前），只按消息编号去重。同一分钟的多次反馈都保留。
+- **取通知与选车解耦**：先取回时间窗内的反馈记录，再解析车辆标注。未显式指定车辆时：
+  - 账号下恰好只有一辆主钥匙车（即使同时有多辆共享/家庭钥匙车），自动用这辆主钥匙车作默认标注；
+  - 账号下只有一辆车，直接用它作默认标注；
+  - 有多辆主钥匙车、只有多辆共享车、或退回到车牌接口无法区分角色时，**直接返回全部记录**（退出码 0，`vehicle` 和 `records[].vin` 为 `null`），并在 `vehicle_choice` 里给出候选清单和 `next` 命令，不凭列表顺序或昵称猜测。
+  - 显式给出 `--plate`、`--vin` 或 `--nickname` 时，始终优先采用显式指定；仅当指定的车没找到或昵称对应不止一辆车时，返回退出码 4（`vehicle_required`），带 `vehicles`、`count` 和 `next`。
 
-**需要选车时**（退出码 4）：
+**纯文本输出**（`--format text`，逐条列出，不用表格）：
 
-```json
-{
-  "ok": false,
-  "status": "vehicle_required",
-  "message": "这个账号下不止一辆车，请先确认要查哪一辆。",
-  "vehicles": [{"index": 1, "plate": "…", "nickname": "…", "vin": "…"}],
-  "count": 6,
-  "next": "lix feedback --date 2027-01-15 --plate <车牌>"
-}
+```text
+理想 AD 反馈记录
+车辆：浙A12345（豆豆）· VIN …（主钥匙）
+时间：2026-12-18 00:00 至 2026-12-19 10:30（含跨午夜同一趟行程里的记录）
+
+共 3 条，最新在前。
+
+1. 2026-12-19 08:30
+   反馈正文
 ```
 
-`count` 是这段时间里找到的记录数。`next` 是带上原有时间范围和输出选项、再加上选车参数的命令：用户答复后照它重跑（车牌里有空格或特殊字符时记得加引号）。
-只有这段时间确实有记录时才会停下来问；没有记录时直接返回 `count: 0`。指定的车没找到时也是这一类，`message` 是“没有找到对应的车辆。”
-
-**Markdown 输出**（`--format markdown`）：
+**Markdown 输出**（`--format markdown`，仅在需要表格时使用）：
 
 ```markdown
 # 理想 AD 反馈记录
 
-车辆：浙A12345（豆豆）· VIN …
+车辆：浙A12345（豆豆）· VIN …（主钥匙）
 时间：2026-12-18 00:00 至 2026-12-19 10:30（含跨午夜同一趟行程里的记录）
 
 共 3 条，最新在前。
@@ -280,5 +287,5 @@ python3 <skill 目录>/scripts/lix.py <命令> [参数]
 ## lix --version
 
 ```json
-{"ok": true, "version": "0.1.1"}
+{"ok": true, "version": "0.2.0"}
 ```

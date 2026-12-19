@@ -105,7 +105,9 @@ class LoginClient:
                             and isinstance(fields["value"], str)
                             and isinstance(fields["domain"], str) and fields["domain"]
                             and isinstance(fields["path"], str) and fields["path"].startswith("/")
-                            and (fields["expires"] is None or isinstance(fields["expires"], (int, float))))
+                            and (fields["expires"] is None or (isinstance(fields["expires"], (int, float))
+                                                               and not isinstance(fields["expires"], bool)
+                                                               and math.isfinite(fields["expires"]))))
             except (KeyError, TypeError):
                 complete = False
             if not complete:

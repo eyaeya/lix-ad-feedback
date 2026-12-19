@@ -17,7 +17,7 @@ from lix_test_support import FAKE_CODE, FAKE_PHONE, FAKE_VIN, FAKE_VIN_2, reply
 from lix import cli, config, http
 from lix.session import IDENTITY_FILE, PENDING_FILE, SESSION_FILE, Home
 from test_lix_account import MAIN_TOKEN, NOW, make_identity, saved
-from test_lix_api import CHARGE_TOKEN, FAKE_VIN_3, LIST_TOKEN, PLATE_PAGE, messages
+from test_lix_api import BASIC_PAGE, CHARGE_TOKEN, FAKE_VIN_3, FAKE_VIN_4, LIST_TOKEN, PLATE_PAGE, messages
 from test_lix_feedback import notice
 from lix import transfer
 from test_lix_login import oauth_callback, setup_replies, token_reply
@@ -26,10 +26,12 @@ from test_lix_login_text import CAPTCHA, SSO
 
 TZ = config.TZ
 MESSAGE_TOKEN = reply({"access_token": "fake-message-token"})
-CAR_1 = {"vin": FAKE_VIN, "plate": "假A00000", "nickname": "假车一"}
-CAR_2 = {"vin": FAKE_VIN_2, "plate": "", "nickname": "假车二"}
-CAR_3 = {"vin": FAKE_VIN_3, "plate": "假B11111", "nickname": "假车三"}
+CAR_1 = {"vin": FAKE_VIN, "plate": "假A00000", "nickname": "假车一", "key_role": "primary"}
+CAR_2 = {"vin": FAKE_VIN_2, "plate": "", "nickname": "假车二", "key_role": "shared"}
+CAR_3 = {"vin": FAKE_VIN_3, "plate": "假B11111", "nickname": "假车三", "key_role": "shared"}
+CAR_4_PRIMARY = {"vin": FAKE_VIN_4, "plate": "假C22222", "nickname": "假主车二", "key_role": "primary"}
 THREE_CARS = [CAR_1, CAR_2, CAR_3]
+TWO_PRIMARY_CARS = [CAR_1, CAR_4_PRIMARY, CAR_2]
 
 
 def at(day, clock):
@@ -129,20 +131,27 @@ class StatusTest(CliCase):
 
 
 class VehiclesTest(CliCase):
-    def test_vehicles_lists_plate_nickname_and_vin(self):
+    def test_vehicles_lists_plate_nickname_vin_and_key_role(self):
         self.sign_in()
-        data, code, transport = self.run_json(["vehicles"], [CHARGE_TOKEN, reply(PLATE_PAGE)])
+        data, code, transport = self.run_json(["vehicles"], [LIST_TOKEN, reply(BASIC_PAGE)])
         self.assertEqual((data, code), ({"ok": True, "count": 3, "vehicles": [
-            {"index": 1, "plate": "假A00000", "nickname": "假车一", "vin": FAKE_VIN},
-            {"index": 2, "plate": "未登记", "nickname": "", "vin": FAKE_VIN_2},
-            {"index": 3, "plate": "假B11111", "nickname": "假车二", "vin": FAKE_VIN_3}]}, 0))
+            {"index": 1, "plate": "假A00000", "nickname": "假车一", "vin": FAKE_VIN, "key_role": "primary"},
+            {"index": 2, "plate": "未登记", "nickname": "假车二别名", "vin": FAKE_VIN_2, "key_role": "shared"},
+            {"index": 3, "plate": "假B11111", "nickname": "假车三", "vin": FAKE_VIN_3, "key_role": "shared"}]}, 0))
         self.assertEqual(self.home.load_json(SESSION_FILE)["vehicles"]["items"][0], CAR_1)
+
+    def test_vehicles_fallback_notes_missing_key_role(self):
+        self.sign_in()
+        data, code, _ = self.run_json(["vehicles"], [LIST_TOKEN, reply(status=500), CHARGE_TOKEN, reply(PLATE_PAGE)])
+        self.assertEqual((code, data["count"]), (0, 3))
+        self.assertTrue(all(item["key_role"] == "unknown" for item in data["vehicles"]))
+        self.assertIn("角色", data["note"])
 
     def test_vehicles_uses_the_cache_unless_asked_to_refresh(self):
         self.sign_in(vehicles=self.cached([CAR_1]))
         data, code, transport = self.run_json(["vehicles"])
         self.assertEqual((data["count"], transport.calls), (1, []))
-        data, code, transport = self.run_json(["vehicles", "--refresh"], [CHARGE_TOKEN, reply({"data": {"vehicleControlCarList": []}})])
+        data, code, transport = self.run_json(["vehicles", "--refresh"], [LIST_TOKEN, reply({"data": []})])
         self.assertEqual((data["count"], len(transport.calls)), (0, 2))
 
     def test_vehicles_needs_a_login(self):
@@ -160,64 +169,99 @@ class FeedbackTest(CliCase):
             "ok": True, "generated_at": "2027-01-15 16:00", "timezone": "Asia/Shanghai",
             "range": {"from": "2027-01-15 00:00", "to": "2027-01-15 16:00", "kind": "today", "merged": True},
             "complete": True, "count": 3, "vehicle": CAR_1,
+            "vehicle_annotation": {"source": "default_primary", "from_notification": False},
             "records": [{"vin": FAKE_VIN, "time": "2027-01-15 08:30", "content": "早高峰的假反馈"},
                         {"vin": FAKE_VIN, "time": "2027-01-15 00:12", "content": "刚过午夜"},
-                        {"vin": FAKE_VIN, "time": "2027-01-14 23:40", "content": "午夜前的假反馈"}]})
-        # 一辆车的账号不用查车辆列表：只换一次票、取一页通知。
+                        {"vin": FAKE_VIN, "time": "2027-01-14 23:40", "content": "午夜前的假反馈"}],
+            "note": cli.ANNOTATION_SINGLE_NOTE})
+        # 缓存有效时只换一次票、取一页通知。
         self.assertEqual([(call[0], path_of(call)) for call in transport.calls], [("POST", "/api/auth"), ("GET", "/mms-api/v1-0/message")])
 
-    def test_several_cars_with_records_asks_which_one_and_says_how_to_continue(self):
+    def test_one_primary_and_multiple_shared_vehicles_auto_annotates_primary_without_blocking(self):
         self.sign_in(vehicles=self.cached(THREE_CARS))
-        data, code, transport = self.run_json(["feedback", "--date", "2027-01-14"], [MESSAGE_TOKEN, page([notice(at(14, "10:00"))])])
-        self.assertEqual((data["ok"], data["status"], code, data["count"]), (False, "vehicle_required", 4, 1))
-        self.assertEqual(data["vehicles"], [
-            {"index": 1, "plate": "假A00000", "nickname": "假车一", "vin": FAKE_VIN},
-            {"index": 2, "plate": "未登记", "nickname": "假车二", "vin": FAKE_VIN_2},
-            {"index": 3, "plate": "假B11111", "nickname": "假车三", "vin": FAKE_VIN_3}])
-        self.assertEqual(data["next"], "lix feedback --date 2027-01-14 --plate <车牌>")
-        # 问用户之前不去查车辆列表。
+        data, code, transport = self.run_json(["feedback", "--date", "2027-01-14"], [MESSAGE_TOKEN, page([notice(at(14, "10:00"), "假反馈内容")])])
+        self.assertEqual(code, 0)
+        self.assertEqual(data["vehicle"], CAR_1)
+        self.assertEqual(data["vehicle_annotation"], {"source": "default_primary", "from_notification": False})
+        self.assertEqual(data["records"], [{"vin": FAKE_VIN, "time": "2027-01-14 10:00", "content": "假反馈内容"}])
+        self.assertNotIn("vehicle_choice", data)
+        self.assertIn("主钥匙", data["note"])
+        self.assertIn("不带车辆信息", data["note"])
         self.assertEqual([path_of(call) for call in transport.calls], ["/api/auth", "/mms-api/v1-0/message"])
 
-    def test_continue_command_keeps_the_time_range_and_options_the_user_asked_for(self):
-        self.sign_in(vehicles=self.cached(THREE_CARS))
-        argv = ["feedback", "--from", "2027-01-15 06:30", "--to", "2027-01-15 08:30", "--oldest-first", "--format", "markdown"]
-        data, code, _ = self.run_json(argv, [MESSAGE_TOKEN, page([notice(at(15, "08:00"))])])
-        self.assertEqual(code, 4)
-        self.assertEqual(data["next"], 'lix feedback --from "2027-01-15 06:30" --to "2027-01-15 08:30" --oldest-first --format markdown --plate <车牌>')
+    def test_multiple_primary_vehicles_returns_records_first_with_null_vin_and_pending_choice(self):
+        self.sign_in(vehicles=self.cached(TWO_PRIMARY_CARS))
+        argv = ["feedback", "--from", "2027-01-15 06:30", "--to", "2027-01-15 08:30", "--oldest-first"]
+        data, code, transport = self.run_json(argv, [MESSAGE_TOKEN, page([notice(at(15, "08:00"), "主车待选时的反馈")])])
+        self.assertEqual((data["ok"], code, data["count"]), (True, 0, 1))
+        self.assertIsNone(data["vehicle"])
+        self.assertEqual(data["records"], [{"vin": None, "time": "2027-01-15 08:00", "content": "主车待选时的反馈"}])
+        self.assertEqual(data["vehicle_annotation"], {
+            "source": "unresolved", "from_notification": False, "reason": "multiple_primary_vehicles"})
+        self.assertEqual(data["vehicle_choice"]["status"], "vehicle_required")
+        self.assertEqual(data["vehicle_choice"]["reason"], "multiple_primary_vehicles")
+        self.assertEqual([item["key_role"] for item in data["vehicle_choice"]["vehicles"]], ["primary", "primary", "shared"])
+        self.assertEqual(data["vehicle_choice"]["next"],
+                         'lix feedback --from "2027-01-15 06:30" --to "2027-01-15 08:30" --oldest-first --plate <车牌>')
+        self.assertIn("不带车辆信息", data["note"])
+        self.assertEqual([path_of(call) for call in transport.calls], ["/api/auth", "/mms-api/v1-0/message"])
+
+    def test_only_shared_vehicles_or_fallback_without_roles_returns_records_without_inferring_ownership(self):
+        self.sign_in(vehicles=self.cached([CAR_2, CAR_3]))
+        data, code, _ = self.run_json(["feedback"], [MESSAGE_TOKEN, page([notice(at(15, "08:00"))])])
+        self.assertEqual((code, data["vehicle"], data["records"][0]["vin"], data["vehicle_choice"]["reason"]),
+                         (0, None, None, "no_primary_vehicle"))
+
+        # 退回到车牌接口时不含可靠角色字段：照常返回记录，明确暴露限制。
+        self.sign_in()
+        data, code, _ = self.run_json(["feedback"], [
+            MESSAGE_TOKEN, page([notice(at(15, "08:00"))]), LIST_TOKEN, reply(status=500), CHARGE_TOKEN, reply(PLATE_PAGE)])
+        self.assertEqual((code, data["vehicle"], data["records"][0]["vin"], data["vehicle_choice"]["reason"]),
+                         (0, None, None, "role_unavailable"))
+        self.assertIn("角色", data["note"])
 
     def test_several_cars_with_no_records_does_not_ask(self):
-        self.sign_in(vehicles=self.cached(THREE_CARS))
+        self.sign_in(vehicles=self.cached(TWO_PRIMARY_CARS))
         data, code, transport = self.run_json(["feedback"], [MESSAGE_TOKEN, page([notice(at(13, "10:00"))])])
         self.assertEqual((code, data["count"], data["vehicle"], data["records"]), (0, 0, None, []))
+        self.assertEqual(data["vehicle_annotation"], {"source": "none", "from_notification": False})
+        self.assertNotIn("vehicle_choice", data)
         self.assertEqual([path_of(call) for call in transport.calls], ["/api/auth", "/mms-api/v1-0/message"])
 
-    def test_naming_the_plate_answers_in_one_go(self):
+    def test_naming_the_plate_overrides_default_and_notes_query_annotation(self):
         self.sign_in()
         trip = [notice(at(15, "08:30"), "第三辆车的假反馈")]
-        data, code, transport = self.run_json(["feedback", "--plate", "假b·11111"], [MESSAGE_TOKEN, page(trip), CHARGE_TOKEN, reply(PLATE_PAGE)])
-        self.assertEqual((code, data["vehicle"], data["records"]), (0, {"vin": FAKE_VIN_3, "plate": "假B11111", "nickname": "假车二"},
-                                                                   [{"vin": FAKE_VIN_3, "time": "2027-01-15 08:30", "content": "第三辆车的假反馈"}]))
+        data, code, transport = self.run_json(["feedback", "--plate", "假b·11111"],
+                                              [MESSAGE_TOKEN, page(trip), LIST_TOKEN, reply(BASIC_PAGE)])
+        self.assertEqual((code, data["vehicle"], data["records"]),
+                         (0, {"vin": FAKE_VIN_3, "plate": "假B11111", "nickname": "假车三", "key_role": "shared"},
+                          [{"vin": FAKE_VIN_3, "time": "2027-01-15 08:30", "content": "第三辆车的假反馈"}]))
+        self.assertEqual(data["vehicle_annotation"], {"source": "explicit", "from_notification": False})
+        self.assertIn("指定车辆标注", data["note"])
         self.assertEqual([path_of(call) for call in transport.calls],
-                         ["/api/auth", "/mms-api/v1-0/message", "/api/auth", "/lcp-bff-app-api/plate-number/v1/list"])
+                         ["/api/auth", "/mms-api/v1-0/message", "/api/auth", "/saos-vehicle-api/v2-0/vehicles/basics"])
 
     def test_naming_the_vin_skips_the_vehicle_list(self):
         self.sign_in()
         data, code, transport = self.run_json(["feedback", "--vin", FAKE_VIN_2.lower()], [MESSAGE_TOKEN, page([notice(at(15, "08:30"))])])
-        self.assertEqual((code, data["vehicle"], data["records"][0]["vin"]), (0, {"vin": FAKE_VIN_2, "plate": "", "nickname": ""}, FAKE_VIN_2))
+        self.assertEqual((code, data["vehicle"], data["records"][0]["vin"]),
+                         (0, {"vin": FAKE_VIN_2, "plate": "", "nickname": "", "key_role": "unknown"}, FAKE_VIN_2))
+        self.assertEqual(data["vehicle_annotation"], {"source": "explicit", "from_notification": False})
         self.assertEqual(len(transport.calls), 2)
 
-    def test_malformed_vin_is_a_usage_error(self):
+    def test_malformed_vin_is_a_usage_error_before_network(self):
         self.sign_in(vehicles=self.cached([CAR_1]))
         for vin in ("SHORT", FAKE_VIN[:-1] + "I", FAKE_VIN + "0"):
             with self.subTest(vin=vin):
                 data, code, transport = self.run_json(["feedback", "--vin", vin], [MESSAGE_TOKEN, page([notice(at(15, "08:30"))])])
-                self.assertEqual((data["status"], code, len(transport.calls)), ("usage", 2, 2))
+                self.assertEqual((data["status"], code, len(transport.calls)), ("usage", 2, 0))
                 self.assertIn("车架号", data["message"])
 
     def test_unknown_plate_is_reported_with_the_list(self):
         self.sign_in(vehicles=self.cached(THREE_CARS))
         data, code, transport = self.run_json(["feedback", "--plate", "假Z99999"], [MESSAGE_TOKEN, page([notice(at(15, "08:30"))])])
-        self.assertEqual((data["status"], code, len(data["vehicles"])), ("vehicle_required", 4, 3))
+        self.assertEqual((data["status"], code, len(data["vehicles"]), data["count"]), ("vehicle_required", 4, 3, 1))
+        self.assertEqual(data["next"], "lix feedback --plate <车牌>")
 
     def test_range_and_order_options_are_passed_through(self):
         self.sign_in(vehicles=self.cached([CAR_1]))
@@ -228,6 +272,20 @@ class FeedbackTest(CliCase):
         data, code, _ = self.run_json(["feedback", "--no-merge"], [MESSAGE_TOKEN, page(items)])
         self.assertEqual((data["range"]["merged"], [record["content"] for record in data["records"]]), (False, ["新的", "旧的"]))
 
+    def test_plain_text_output_lists_entries_without_markdown_tables(self):
+        self.sign_in(vehicles=self.cached(TWO_PRIMARY_CARS))
+        items = [notice(at(15, "08:30"), "第一行\n第二行"), notice(at(15, "07:00"), "第二条")]
+        text, err, code, _ = self.run_cli(["feedback", "--format", "text"], [MESSAGE_TOKEN, page(items)])
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("理想 AD 反馈记录", text)
+        self.assertIn("车辆：未标注", text)
+        self.assertIn("1. 2027-01-15 08:30\n   第一行\n   第二行", text)
+        self.assertIn("2. 2027-01-15 07:00\n   第二条", text)
+        self.assertNotIn("| --- |", text)
+        self.assertIn("候选车辆", text)
+        self.assertIn("后续命令：lix feedback --format text --plate <车牌>", text)
+        self.assertIn("注：", text)
+
     def test_markdown_output_is_ready_to_show(self):
         self.sign_in(vehicles=self.cached([CAR_1]))
         items = [notice(at(15, "08:30"), "带竖线|和\n换行的假反馈"), notice(at(15, "07:00"), "第二条"),
@@ -235,22 +293,22 @@ class FeedbackTest(CliCase):
         text, err, code, _ = self.run_cli(["feedback", "--format", "markdown"], [MESSAGE_TOKEN, page(items)])
         self.assertEqual((code, err), (0, ""))
         self.assertIn("# 理想 AD 反馈记录", text)
-        self.assertEqual(text.splitlines()[2], "车辆：假A00000（假车一）· VIN " + FAKE_VIN)
+        self.assertEqual(text.splitlines()[2], "车辆：假A00000（假车一）· VIN " + FAKE_VIN + "（主钥匙）")
         self.assertIn("2027-01-15 00:00 至 2027-01-15 16:00", text)
         self.assertIn("| 2027-01-15 08:30 | 带竖线\\|和<br>换行的假反馈 |", text)
         self.assertIn("| 2027-01-15 07:00 | 第二条 |", text)
         self.assertIn("| 2027-01-15 06:00 | 本来就写着\\\\\\|的假反馈 |", text)
         self.assertIn("共 3 条，最新在前。", text)
-        self.assertNotIn("注：", text)
+        self.assertIn("注：" + cli.ANNOTATION_SINGLE_NOTE, text)
         with self.assertRaises(ValueError):
             json.loads(text)
 
     def test_markdown_without_a_nickname_or_with_the_oldest_first_option(self):
-        self.sign_in(vehicles=self.cached([{"vin": FAKE_VIN, "plate": "假A00000", "nickname": ""}]))
+        self.sign_in(vehicles=self.cached([{"vin": FAKE_VIN, "plate": "假A00000", "nickname": "", "key_role": "primary"}]))
         items = [notice(at(15, "08:30"), "新的"), notice(at(15, "07:00"), "旧的")]
         text, _, code, _ = self.run_cli(["feedback", "--format", "markdown", "--oldest-first"], [MESSAGE_TOKEN, page(items)])
         self.assertEqual(code, 0)
-        self.assertEqual(text.splitlines()[2], "车辆：假A00000 · VIN " + FAKE_VIN)
+        self.assertEqual(text.splitlines()[2], "车辆：假A00000 · VIN " + FAKE_VIN + "（主钥匙）")
         self.assertIn("共 2 条，最早在前。", text)
         self.assertLess(text.index("| 2027-01-15 07:00 | 旧的 |"), text.index("| 2027-01-15 08:30 | 新的 |"))
 
@@ -261,23 +319,24 @@ class FeedbackTest(CliCase):
         self.assertIn("没有 AD 反馈记录", text)
         self.sign_in()
         text, _, code, _ = self.run_cli(["feedback", "--format", "markdown"],
-                                        [MESSAGE_TOKEN, page([notice(at(15, "08:30"))]), CHARGE_TOKEN, reply(status=500), LIST_TOKEN, reply(status=500)])
+                                        [MESSAGE_TOKEN, page([notice(at(15, "08:30"))]), LIST_TOKEN, reply(status=500), CHARGE_TOKEN, reply(status=500)])
         self.assertEqual(code, 0)
-        self.assertIn("车辆：未能确定", text)
+        self.assertIn("车辆：未标注", text)
         self.assertIn("| 2027-01-15 08:30 | 假反馈正文 |", text)
         self.assertIn("注：" + cli.VEHICLES_NOTE, text)
 
     def test_unavailable_vehicle_list_does_not_hide_the_records(self):
         self.sign_in()
         data, code, transport = self.run_json(["feedback"], [MESSAGE_TOKEN, page([notice(at(15, "08:30"))]),
-                                                             CHARGE_TOKEN, reply(status=500), LIST_TOKEN, reply(status=500)])
+                                                             LIST_TOKEN, reply(status=500), CHARGE_TOKEN, reply(status=500)])
         self.assertEqual(code, 0)
         self.assertEqual((data["vehicle"], data["records"][0]["vin"], data["count"]), (None, None, 1))
+        self.assertEqual(data["vehicle_annotation"], {"source": "unresolved", "from_notification": False, "reason": "vehicles_unavailable"})
         self.assertIn("--vin", data["note"])
 
     def test_account_without_vehicles_still_lists_the_records(self):
         self.sign_in()
-        data, code, _ = self.run_json(["feedback"], [MESSAGE_TOKEN, page([notice(at(15, "08:30"))]), CHARGE_TOKEN, reply({"data": {}})])
+        data, code, _ = self.run_json(["feedback"], [MESSAGE_TOKEN, page([notice(at(15, "08:30"))]), LIST_TOKEN, reply({"data": []})])
         self.assertEqual((code, data["vehicle"], data["count"]), (0, None, 1))
         self.assertIn("没有车辆", data["note"])
 
@@ -300,7 +359,7 @@ class FeedbackTest(CliCase):
 
     def test_feedback_only_ever_reads(self):
         self.sign_in()
-        _, _, _, transport = self.run_cli(["feedback", "--plate", "假A00000"], [MESSAGE_TOKEN, page([notice(at(15, "08:30"))]), CHARGE_TOKEN, reply(PLATE_PAGE)])
+        _, _, _, transport = self.run_cli(["feedback", "--plate", "假A00000"], [MESSAGE_TOKEN, page([notice(at(15, "08:30"))]), LIST_TOKEN, reply(BASIC_PAGE)])
         business = [call for call in transport.calls if "api-app.lixiang.com" in call[1]]
         self.assertEqual([call[0] for call in business], ["GET", "GET"])
 
@@ -531,7 +590,7 @@ class ExportImportTest(CliCase):
 class PortabilityTest(CliCase):
     def test_output_is_utf8_even_when_the_console_defaults_to_another_encoding(self):
         # Windows 中文系统的控制台和管道默认是 GBK：反馈正文里的一个表情符号就会让输出报错。统一按 UTF-8 输出。
-        self.sign_in(vehicles=self.cached([{"vin": FAKE_VIN, "plate": "假A00000", "nickname": "假车\U0001F697"}]))
+        self.sign_in(vehicles=self.cached([{"vin": FAKE_VIN, "plate": "假A00000", "nickname": "假车\U0001F697", "key_role": "primary"}]))
         raw, errors = io.BytesIO(), io.BytesIO()
         console, log = io.TextIOWrapper(raw, encoding="cp936"), io.TextIOWrapper(errors, encoding="cp936")
         code = cli.main(["vehicles"], stdout=console, stderr=log, home=self.home.path, transport=support.Replies(), clock=lambda: NOW)

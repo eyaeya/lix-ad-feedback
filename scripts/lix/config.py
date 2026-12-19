@@ -6,7 +6,7 @@ C3H3-AI/ha-lixiang（MIT），许可见 THIRD_PARTY_NOTICES.md。
 
 from datetime import timedelta, timezone
 
-VERSION = "0.1.1"
+VERSION = "0.2.0"
 
 # 理想的接口都在国内，时间一律按北京时间算，不看运行机器的时区。
 TZ = timezone(timedelta(hours=8), "Asia/Shanghai")

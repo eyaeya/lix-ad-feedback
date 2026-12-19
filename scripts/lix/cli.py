@@ -1,6 +1,6 @@
 """命令行：解析参数、调用各模块、把结果作为一个 JSON 对象输出。
 
-每个命令在标准输出打印一个 JSON 对象；只有 feedback --format markdown 例外，打印给人看的表格。
+每个命令在标准输出打印一个 JSON 对象；只有 export、feedback --format text、feedback --format markdown 例外。
 出错时的退出码见 errors.py。说明文字只写工具自己定义的内容，不含令牌、Cookie、手机号，也不拼接上游响应原文。
 """
 
@@ -21,13 +21,21 @@ from .errors import EXIT_CANCELLED, EXIT_OK, EXIT_UPSTREAM, LixError
 from .session import Home
 
 VERSION = config.VERSION
-PLAIN_ARGUMENT = re.compile(r"[A-Za-z0-9_./:%+,=-]*")
+PLAIN_ARGUMENT = re.compile(r"[A-Za-z0-9_./:%+,=-]+")
 LOGOUT_NOTE = "只删除了这台机器上保存的登录，没有向官方服务器注销。"
 INCOMPLETE_NOTE = "通知列表取到了页数上限，还没有取全，跨午夜的记录可能不全。"
-VEHICLES_NOTE = "没有取到车辆列表，这次的记录没有标出是哪辆车（vin 为空）。确定要哪辆车的话，可以加 --vin <车架号> 重新查询。"
-NO_VEHICLE_NOTE = "这个账号下没有车辆，所以记录里没有车架号。"
+VEHICLES_NOTE = "官方通知本身不带车辆信息，且这次没有取到车辆列表，所以记录里的车架号为空。确定要标注哪辆车的话，可以加 --vin <车架号> 重新查询。"
+NO_VEHICLE_NOTE = "官方通知本身不带车辆信息，且这个账号下没有车辆，所以记录里的车架号为空。"
+ANNOTATION_EXPLICIT_NOTE = "官方通知本身不带车辆信息；本次结果中的车架号是按指定车辆标注的，并非从通知中解析。"
+ANNOTATION_PRIMARY_WITH_SHARED_NOTE = (
+    "官方通知本身不带车辆信息；本次结果中的车架号按账号下唯一主钥匙车辆默认标注，并非从通知中解析。"
+    "如需标注为其他车辆，可加 --plate、--nickname 或 --vin 指定。"
+)
+ANNOTATION_SINGLE_NOTE = "官方通知本身不带车辆信息；本次结果中的车架号按账号下的车辆默认标注，并非从通知中解析。"
+ROLE_UNAVAILABLE_NOTE = "当前退回到了车牌接口，未能获取可靠的主钥匙/共享车辆角色信息，未按列表顺序或昵称推断归属。"
 EXPORT_NOTE = "上面这段文本就是这份登录的凭据（有效至 %s）。只交给本人，或本人信任的另一处 AI 助手去运行 lix import；不要写进日志或仓库。\n"
 NO_TEXT_MESSAGE = "没有收到要导入的登录文本。请用 --text 给出它，或者把它通过管道送到标准输入。"
+ROLE_LABELS = {"primary": "主钥匙", "shared": "共享/家庭钥匙", "unknown": "角色未知"}
 
 
 class _Parser(argparse.ArgumentParser):
@@ -92,7 +100,7 @@ def build_parser():
     status = sub.add_parser("status", parents=[common], help="是否已登录、登录到期时间、车辆数")
     status.add_argument("--check", action="store_true", help="向官方确认这份登录还能用（联网一次）")
 
-    vehicles = sub.add_parser("vehicles", parents=[common], help="账号下的车辆：车牌、昵称、VIN")
+    vehicles = sub.add_parser("vehicles", parents=[common], help="账号下的车辆：车牌、昵称、VIN、钥匙角色")
     vehicles.add_argument("--refresh", action="store_true", help="不用缓存，重新向官方取一次")
 
     query = sub.add_parser("feedback", parents=[common], help="查 AD 反馈记录。不带参数就是今天")
@@ -101,12 +109,13 @@ def build_parser():
     times.add_argument("--from", dest="start", help='起点，如 "2027-01-15 22:00"')
     query.add_argument("--to", dest="end", help='终点，要和 --from 一起用，如 "2027-01-16 02:00"；不写就是到现在')
     choice = query.add_mutually_exclusive_group()
-    choice.add_argument("--plate", help="要查哪辆车：车牌号")
-    choice.add_argument("--vin", help="要查哪辆车：车架号")
-    choice.add_argument("--nickname", help="要查哪辆车：车辆昵称")
+    choice.add_argument("--plate", help="标注哪辆车的车架号：车牌号")
+    choice.add_argument("--vin", help="标注哪辆车的车架号：车架号")
+    choice.add_argument("--nickname", help="标注哪辆车的车架号：车辆昵称")
     query.add_argument("--no-merge", action="store_true", help="不把跨午夜的同一趟行程一起带出来")
     query.add_argument("--oldest-first", action="store_true", help="最早的记录排在前面（默认最新在前）")
-    query.add_argument("--format", choices=("json", "markdown"), default="json", help="输出格式，默认 json")
+    query.add_argument("--format", choices=("json", "text", "markdown"), default="json",
+                       help="输出格式：json（默认）、text（纯文本逐条列出）、markdown（表格）")
 
     sub.add_parser("logout", parents=[common], help="删除这台机器上保存的登录（不联网）")
     return parser
@@ -260,19 +269,21 @@ def _status(run):
 
 def _vehicles(run):
     items = api.vehicles(_account(run), refresh=run.args.refresh)
-    return _emit(run.stdout, {"ok": True, "count": len(items), "vehicles": api.listed(items)})
+    payload = {"ok": True, "count": len(items), "vehicles": api.listed(items)}
+    if items and any((item.get("key_role") or "unknown") == "unknown" for item in items):
+        payload["note"] = ROLE_UNAVAILABLE_NOTE
+    return _emit(run.stdout, payload)
 
 
 # ---- feedback ----
 
-def _vehicle(account, args):
-    """定下是哪辆车。直接给了车架号就不用再查车辆列表。"""
-    if args.vin is not None:
-        vin = args.vin.strip().upper()
-        if not api.VIN_PATTERN.fullmatch(vin):
-            raise LixError("usage", "车架号应该是 17 位，由数字和不带 I、O、Q 的大写字母组成。")
-        return {"vin": vin, "plate": "", "nickname": ""}
-    return api.choose_vehicle(api.vehicles(account), plate=args.plate, nickname=args.nickname)
+def _validated_vin(raw):
+    if raw is None:
+        return None
+    vin = raw.strip().upper()
+    if not api.VIN_PATTERN.fullmatch(vin):
+        raise LixError("usage", "车架号应该是 17 位，由数字和不带 I、O、Q 的大写字母组成。")
+    return vin
 
 
 def _quoted(value):
@@ -280,7 +291,7 @@ def _quoted(value):
 
 
 def _continue(args):
-    """要用户选车时给 Agent 的下一条命令：保留原来的时间范围和输出选项，再加上选车参数。"""
+    """要用户选车标注时给 Agent 的下一条命令：保留原来的时间范围和输出选项，再加上选车参数。"""
     parts = ["lix", "feedback"]
     for flag, value in (("--date", args.date), ("--from", args.start), ("--to", args.end)):
         if value is not None:
@@ -295,32 +306,75 @@ def _continue(args):
     return " ".join(parts)
 
 
+def _resolve_annotation(account, args, explicit_vin, records_count):
+    """在取回反馈记录后，解析本次查询的车辆标注；除非显式指定了无法匹配的车辆，否则绝不阻断返回记录。"""
+    if explicit_vin is not None:
+        vehicle = {"vin": explicit_vin, "plate": "", "nickname": "", "key_role": "unknown"}
+        return vehicle, {"source": "explicit", "from_notification": False}, None, [ANNOTATION_EXPLICIT_NOTE]
+    try:
+        items = api.vehicles(account)
+    except LixError as error:
+        if error.status != "upstream":
+            raise
+        annotation = {"source": "unresolved", "from_notification": False, "reason": "vehicles_unavailable"}
+        return None, annotation, None, [VEHICLES_NOTE]
+    try:
+        resolution = api.resolve_vehicle(items, plate=args.plate, nickname=args.nickname)
+    except LixError as error:
+        if error.status == "vehicle_required":
+            error.payload.update(count=records_count, **{"next": _continue(args)})
+        raise
+    annotation = {"source": resolution.source, "from_notification": False}
+    if resolution.reason is not None:
+        annotation["reason"] = resolution.reason
+    if resolution.source == "explicit":
+        return resolution.vehicle, annotation, None, [ANNOTATION_EXPLICIT_NOTE]
+    if resolution.source == "default_primary":
+        note = ANNOTATION_PRIMARY_WITH_SHARED_NOTE if len(items) > 1 else ANNOTATION_SINGLE_NOTE
+        return resolution.vehicle, annotation, None, [note]
+    if resolution.source == "default_single":
+        notes = [ANNOTATION_SINGLE_NOTE]
+        if resolution.reason == "role_unavailable":
+            notes.append(ROLE_UNAVAILABLE_NOTE)
+        return resolution.vehicle, annotation, None, notes
+    if resolution.source == "unresolved":
+        choice = {
+            "status": "vehicle_required",
+            "reason": resolution.reason,
+            "message": resolution.message,
+            "vehicles": api.listed(items),
+            "next": _continue(args),
+        }
+        return None, annotation, choice, [resolution.message]
+    return None, annotation, None, [NO_VEHICLE_NOTE]
+
+
 def _feedback(run):
     args = run.args
     if args.end is not None and args.start is None:
         raise LixError("usage", "“--to”要和“--from”一起用。")
+    explicit_vin = _validated_vin(args.vin)
     now = _now(run.clock)
     window = feedback.resolve_window(now=now, date=args.date, start=args.start, end=args.end, merge=not args.no_merge)
     account = _account(run)
     records, complete = feedback.collect(lambda number: api.notice_page(account, number), window)
     notes = [] if complete else [INCOMPLETE_NOTE]
-    vehicle = None
+    vehicle, vehicle_choice = None, None
+    vehicle_annotation = {"source": "none", "from_notification": False}
     if records:
-        try:
-            vehicle = _vehicle(account, args)
-        except LixError as error:
-            if error.status == "vehicle_required":
-                error.payload.update(count=len(records), **{"next": _continue(args)})
-                raise
-            if error.status != "upstream":
-                raise
-            notes.append(VEHICLES_NOTE)
-        else:
-            if vehicle is None:
-                notes.append(NO_VEHICLE_NOTE)
-    data = feedback.result(records, window, vehicle, complete=complete, now=now, oldest_first=args.oldest_first)
+        vehicle, vehicle_annotation, vehicle_choice, extra_notes = _resolve_annotation(
+            account, args, explicit_vin, len(records))
+        notes.extend(extra_notes)
+    data = feedback.result(
+        records, window, vehicle, complete=complete, now=now, oldest_first=args.oldest_first,
+        vehicle_annotation=vehicle_annotation, vehicle_choice=vehicle_choice,
+    )
     if notes:
         data["note"] = "".join(notes)
+    if args.format == "text":
+        run.stdout.write(_plain_text(data, notes, oldest_first=args.oldest_first))
+        run.stdout.flush()
+        return EXIT_OK
     if args.format == "markdown":
         run.stdout.write(_markdown(data, notes, oldest_first=args.oldest_first))
         run.stdout.flush()
@@ -334,15 +388,57 @@ def _cell(text):
     return re.sub(r"(\\*)\|", lambda match: "\\" * (2 * len(match.group(1)) + 1) + "|", flat)
 
 
-def _markdown(data, notes, *, oldest_first):
+def _vehicle_label(data):
     vehicle = data["vehicle"]
     if vehicle is None:
-        name = "未能确定"
+        return "未标注"
+    name = vehicle["plate"] or "未登记"
+    name += "（%s）· VIN " % vehicle["nickname"] if vehicle["nickname"] else " · VIN "
+    name += vehicle["vin"]
+    role = ROLE_LABELS.get(vehicle.get("key_role"))
+    if role and vehicle.get("key_role") in ("primary", "shared"):
+        name += "（%s）" % role
+    return name
+
+
+def _choice_lines(choice):
+    lines = ["", "候选车辆（如需为以上记录标注车架号，可选定一辆重跑）："]
+    for item in choice["vehicles"]:
+        role = ROLE_LABELS.get(item.get("key_role"), "角色未知")
+        label = "%d. %s" % (item["index"], item["plate"])
+        if item["nickname"]:
+            label += "（%s）" % item["nickname"]
+        label += " · %s · VIN %s" % (role, item["vin"])
+        lines.append(label)
+    lines.append("后续命令：" + choice["next"])
+    return lines
+
+
+def _plain_text(data, notes, *, oldest_first):
+    lines = [
+        "理想 AD 反馈记录",
+        "车辆：" + _vehicle_label(data),
+        "时间：%s 至 %s%s" % (data["range"]["from"], data["range"]["to"],
+                             "（含跨午夜同一趟行程里的记录）" if data["range"]["merged"] else ""),
+    ]
+    if not data["count"]:
+        lines += ["", "这段时间没有 AD 反馈记录。"]
     else:
-        name = vehicle["plate"] or "未登记"
-        name += "（%s）· VIN " % vehicle["nickname"] if vehicle["nickname"] else " · VIN "
-        name += vehicle["vin"]
-    lines = ["# 理想 AD 反馈记录", "", "车辆：" + name,
+        lines += ["", "共 %d 条，%s。" % (data["count"], "最早在前" if oldest_first else "最新在前")]
+        for index, record in enumerate(data["records"], 1):
+            lines.append("")
+            lines.append("%d. %s" % (index, record["time"]))
+            content_lines = record["content"].replace("\r\n", "\n").split("\n")
+            lines += ["   " + line for line in content_lines]
+    if data.get("vehicle_choice"):
+        lines += _choice_lines(data["vehicle_choice"])
+    for note in notes:
+        lines += ["", "注：" + note]
+    return "\n".join(lines) + "\n"
+
+
+def _markdown(data, notes, *, oldest_first):
+    lines = ["# 理想 AD 反馈记录", "", "车辆：" + _vehicle_label(data),
              "时间：%s 至 %s%s" % (data["range"]["from"], data["range"]["to"],
                                  "（含跨午夜同一趟行程里的记录）" if data["range"]["merged"] else ""), ""]
     if not data["count"]:
@@ -351,6 +447,8 @@ def _markdown(data, notes, *, oldest_first):
         lines += ["共 %d 条，%s。" % (data["count"], "最早在前" if oldest_first else "最新在前"), "",
                   "| 反馈时间 | 反馈内容 |", "| --- | --- |"]
         lines += ["| %s | %s |" % (record["time"], _cell(record["content"])) for record in data["records"]]
+    if data.get("vehicle_choice"):
+        lines += _choice_lines(data["vehicle_choice"])
     for note in notes:
         lines += ["", "注：" + note]
     return "\n".join(lines) + "\n"

@@ -19,7 +19,7 @@ from .errors import LixError
 
 AD_TYPE = 200
 TITLE = re.compile(r"^您(\d{1,2})月(\d{1,2})日(\d{1,2})点(\d{1,2})分的AD反馈成功$")
-SUMMARY_PREFIX = re.compile(r"^处理进度：\s*\S+\s*反馈内容[:：]\s*")
+SUMMARY_PREFIX = re.compile(r"^处理进度[:：]\s*\S+\s*反馈内容[:：]\s*")
 MOMENT_FORMATS = ("%Y-%m-%d %H:%M", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d")
 
 # 相邻两条反馈不超过两小时算同一趟行程。
@@ -81,8 +81,10 @@ def resolve_window(*, now, date=None, start=None, end=None, merge=True):
         raise LixError("usage", "“某一天”和“起止时间”只能选一种。")
     try:
         if date is not None:
+            if ":" in str(date):
+                raise ValueError
             day = parse_moment(date)
-            if day.hour or day.minute:
+            if day.hour or day.minute or day.second or day.microsecond:
                 raise ValueError
             return Window(day, day + timedelta(days=1), "date", merge, merge)
         if start is not None or end is not None:
@@ -115,11 +117,17 @@ def parse(item):
     sent = _sent_at(item.get("sendOn"))
     if match is None or sent is None:
         return None
+    month, day, hour, minute = (int(match.group(index)) for index in range(1, 5))
     try:
-        feedback_at = sent.replace(month=int(match.group(1)), day=int(match.group(2)), hour=int(match.group(3)),
-                                   minute=int(match.group(4)), second=0, microsecond=0)
+        try:
+            feedback_at = datetime(sent.year, month, day, hour, minute, tzinfo=config.TZ)
+        except ValueError:
+            if month == 2 and day == 29:
+                feedback_at = datetime(sent.year - 1, month, day, hour, minute, tzinfo=config.TZ)
+            else:
+                raise
         if feedback_at - sent > YEAR_TOLERANCE:
-            feedback_at = feedback_at.replace(year=sent.year - 1)
+            feedback_at = datetime(sent.year - 1, month, day, hour, minute, tzinfo=config.TZ)
     except ValueError:
         return None
     summary = item.get("summary")
@@ -143,7 +151,7 @@ def collect(fetch, window, max_pages=config.MAX_PAGES):
     记录按通知列表的顺序（最新在前）。分页跟着行程链条走：每取一页就重算已经并入的最早一条反馈，
     取到“这一条再往前两小时”之前的通知为止。
     """
-    records, seen, oldest, count = [], set(), None, 0
+    records, seen, oldest = [], set(), None
     for page_number in range(max_pages):
         data = fetch(page_number)
         elements = [item for item in data.elements if isinstance(item, dict)]
@@ -155,7 +163,6 @@ def collect(fetch, window, max_pages=config.MAX_PAGES):
             if record is not None and record.key not in seen:
                 seen.add(record.key)
                 records.append(record)
-        count += 1
         total = data.total_pages
         ended = not elements or (type(total) is int and page_number + 1 >= total)
         if ended or (oldest is not None and oldest < _floor(records, window)):
@@ -210,8 +217,9 @@ def select(records, window):
     return [record for record in records if record.key in wanted]
 
 
-def result(records, window, vehicle, *, complete, now, oldest_first=False, note=None):
-    """给命令行用的结果：车辆、时间范围、记录列表。"""
+def result(records, window, vehicle, *, complete, now, oldest_first=False, note=None,
+           vehicle_annotation=None, vehicle_choice=None):
+    """给命令行用的结果：车辆标注、时间范围、记录列表。"""
     ordered = list(reversed(records)) if oldest_first else list(records)
     vin = vehicle.get("vin") if vehicle else None
     output = {
@@ -220,6 +228,10 @@ def result(records, window, vehicle, *, complete, now, oldest_first=False, note=
         "complete": complete, "count": len(ordered), "vehicle": dict(vehicle) if vehicle else None,
         "records": [{"vin": vin, "time": format(record.feedback_at), "content": record.content} for record in ordered],
     }
+    if vehicle_annotation is not None:
+        output["vehicle_annotation"] = dict(vehicle_annotation)
+    if vehicle_choice is not None:
+        output["vehicle_choice"] = dict(vehicle_choice)
     if note:
         output["note"] = note
     return output

@@ -55,10 +55,10 @@ class ParseTest(unittest.TestCase):
         self.assertEqual(record.content, "这是一个假想的园区入口\n第二行")
         self.assertEqual(record.message_id, "fake-id-one")
 
-    def test_type_may_come_as_text_and_colon_may_be_full_width(self):
+    def test_type_may_come_as_text_and_colon_may_be_full_width_or_half_width(self):
         item = notice(at("21 23:40"))
         item["action"] = json.dumps({"type": "200"})
-        item["summary"] = "处理进度：处理中\n反馈内容：　假正文　"
+        item["summary"] = "处理进度: 处理中\n反馈内容：　假正文　"
         self.assertEqual(feedback.parse(item).content, "假正文")
 
     def test_anything_that_is_not_an_ad_feedback_notice_is_ignored(self):
@@ -80,8 +80,10 @@ class ParseTest(unittest.TestCase):
         # 平时标题里的时间不会晚于发出时间，年份就是发出时间的年份。
         self.assertEqual(feedback.parse(notice(at("12-19 10:00"))).feedback_at.year, 2026)
 
-    def test_impossible_dates_are_ignored(self):
+    def test_impossible_dates_are_ignored_while_leap_day_is_accepted(self):
         self.assertIsNone(feedback.parse(notice(at("21 23:40")) | {"title": "您2月30日23点40分的AD反馈成功"}))
+        leap = notice(datetime(2028, 2, 29, 23, 58, tzinfo=TZ))
+        self.assertEqual(feedback.parse(leap).feedback_at, datetime(2028, 2, 29, 23, 58, tzinfo=TZ))
 
     def test_summary_without_the_expected_prefix_is_kept_whole(self):
         item = notice(at("21 23:40"))
@@ -128,7 +130,8 @@ class WindowTest(unittest.TestCase):
     def test_unusable_ranges_are_usage_errors(self):
         now = at("12-19 9:00")
         cases = [dict(start="yesterday"), dict(start="2026-10-21 22:00", end="2026-10-21 21:00"),
-                 dict(start="2026-13-01"), dict(date="2026-02-30"), dict(date="10-21"), dict(start="2026-10-21", date="2026-10-22")]
+                 dict(start="2026-13-01"), dict(date="2026-02-30"), dict(date="10-21"),
+                 dict(date="2026-10-21 00:00:30"), dict(start="2026-10-21", date="2026-10-22")]
         for case in cases:
             with self.subTest(case=case), self.assertRaises(LixError) as caught:
                 feedback.resolve_window(now=now, **case)
@@ -157,6 +160,17 @@ class CollectTest(unittest.TestCase):
         records, _, calls, _ = self.run_collect([[notice(moment) for moment in trip] + [other(at("10-21 19:00"))]], at("10-22 9:00"))
         self.assertEqual([moment for moment, _ in records], ["10-22 00:30", "10-21 22:40"])
         self.assertEqual(calls, [0])
+
+    def test_cross_midnight_chains_from_after_midnight_not_fixed_two_hours_before_midnight(self):
+        # 0 点后的 01:40 距 23:50 在 2 小时内，再向前递推 22:00、20:10 均在 2 小时内，直到 18:05 超过 2 小时断开。
+        chained = [at("10-22 1:40"), at("10-21 23:50"), at("10-21 22:00"), at("10-21 20:10"), at("10-21 18:05")]
+        records, complete, _, _ = self.run_collect([[notice(moment) for moment in chained]], at("10-22 9:00"))
+        self.assertEqual(([moment for moment, _ in records], complete),
+                         (["10-22 01:40", "10-21 23:50", "10-21 22:00", "10-21 20:10"], True))
+        # 0 点后第一条在 02:05，距 23:55 超过 2 小时：尽管 23:55 在 0 点前两小时内，也不并入。
+        disconnected = [at("10-22 2:05"), at("10-21 23:55")]
+        records, _, _, _ = self.run_collect([[notice(moment) for moment in disconnected]], at("10-22 9:00"))
+        self.assertEqual([moment for moment, _ in records], ["10-22 02:05"])
 
     def test_exactly_two_hours_apart_is_still_one_trip(self):
         trip = [at("10-22 0:30"), at("10-21 22:30"), at("10-21 20:29")]

@@ -3,6 +3,7 @@
 import base64
 from datetime import datetime
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -110,7 +111,7 @@ def _login_required(message):
 
 
 def _time_or_none(value):
-    return value is None or isinstance(value, (int, float)) and not isinstance(value, bool)
+    return value is None or (isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value))
 
 
 def validated(data):
@@ -249,8 +250,9 @@ class Account:
     # ---- 换票 ----
 
     def token(self, audience, scope):
-        """为某个受众换一个短期令牌。同一受众在进程里复用，到期前不再申请。"""
-        cached = self._tokens.get(audience)
+        """为某个受众换一个短期令牌。同一受众与范围在进程里复用，到期前不再申请。"""
+        cache_key = (audience, scope)
+        cached = self._tokens.get(cache_key)
         if cached and (cached[1] is None or cached[1] - self.clock() > TOKEN_MARGIN):
             return cached[0]
         result = self._auth_request("换票", "/api/auth", {
@@ -267,7 +269,7 @@ class Account:
         expires = login.token_expiry(result, self.clock())
         if expires is None and claims is not None and _time_or_none(claims.get("exp")):
             expires = claims["exp"]
-        self._tokens[audience] = (access, expires)
+        self._tokens[cache_key] = (access, expires)
         return access
 
     def _send(self, what, request, stage, **details):
@@ -347,6 +349,7 @@ class Account:
         出错时用 stage（给程序看的标识）、subject 和 page（给人看的：哪一步、第几页，页号从 1 数）说明是哪一次读取出了问题。
         """
         token = self.token(audience, scope)
+        main_token = self.access_token() if session_header else None
         url = config.API_ORIGIN + path + ("?" + urllib.parse.urlencode(query) if query else "")
         details = {"page": page} if page is not None else {}
 
@@ -355,8 +358,8 @@ class Account:
             # 随机数用带连字符的 UUID，与联网实测过的请求一致。
             headers = self.identity.headers("GET", b"", timestamp_ms=int(now * 1000), nonce=str(uuid.uuid4()))
             headers["Authorization"] = "Bearer " + token
-            if session_header:
-                headers["X-CHJ-Token"] = self.access_token()
+            if main_token is not None:
+                headers["X-CHJ-Token"] = main_token
             return self.transport("GET", url, headers, b"")
 
         def refuse(status, message, **extra):
@@ -380,7 +383,7 @@ class Account:
             refuse("upstream", "接口返回的内容无法识别；未自动重试。")
         code = data.get("code")
         number = code if isinstance(code, int) and not isinstance(code, bool) else None
-        if data.get("success") is False or code not in (None, 0, "0", "success"):
+        if data.get("success") is False or code not in (None, 0, "0", "success") or data.get("errors"):
             refuse("upstream", "接口报告这次读取没有成功。" if number is None
                    else "接口返回了业务码 %d，这次读取没有成功。" % number, code=number)
         return data
